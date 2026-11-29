@@ -823,6 +823,8 @@ func (p *Porter) resolveParameterSources(ctx context.Context, bun cnab.ExtendedB
 			}
 
 			span.Debugf("Injected installation %s output %s as parameter %s", installation, outputName, parameterName)
+			// The first available source wins; later sources are fallbacks.
+			break
 		}
 	}
 
