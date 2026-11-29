@@ -93,7 +93,7 @@ func TestResolveParameterSources_Priority(t *testing.T) {
 				},
 			}
 
-			got, err := p.resolveParameterSources(context.Background(), bun, storage.NewInstallation("dev", "app"))
+			got, err := p.resolveParameterSources(context.Background(), bun, storage.NewInstallation("dev", "app"), nil)
 			if tc.wantError != nil {
 				assert.ErrorIs(t, err, tc.wantError)
 			} else {
@@ -101,6 +101,79 @@ func TestResolveParameterSources_Priority(t *testing.T) {
 			}
 			assert.Equal(t, tc.want, got)
 			assert.Equal(t, installations[:tc.wantLookups], lookups)
+		})
+	}
+}
+
+func TestFinalizeParameters_SkipOverriddenSources(t *testing.T) {
+	t.Parallel()
+
+	storageError := errors.New("output unavailable")
+	tests := []struct {
+		name       string
+		typeName   string
+		raw        string
+		want       interface{}
+		file       bool
+		invalid    bool
+		otherError error
+	}{
+		{name: "string override", typeName: "string", raw: "manual", want: "manual"},
+		{name: "empty override", typeName: "string", raw: "", want: ""},
+		{name: "boolean override", typeName: "boolean", raw: "false", want: false},
+		{name: "file override", typeName: "string", raw: "/state", file: true, want: "bWFudWFs"},
+		{name: "invalid override is still validated", typeName: "boolean", raw: "invalid", invalid: true},
+		{name: "other source error is still returned", typeName: "string", raw: "manual", otherError: storageError},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := NewTestPorter(t)
+			defer p.Close()
+
+			var sources cnab.ParameterSources
+			sources.SetParameterFromOutput("overridden", "overridden")
+			sources.SetParameterFromOutput("other", "other")
+			bun := cnab.NewBundle(bundle.Bundle{
+				RequiredExtensions: []string{cnab.ParameterSourcesExtensionKey},
+				Custom:             map[string]interface{}{cnab.ParameterSourcesExtensionKey: sources},
+				Parameters: map[string]bundle.Parameter{
+					"overridden": {Definition: "overridden", Required: true},
+					"other":      {Definition: "other", Required: true},
+				},
+				Definitions: definition.Definitions{
+					"overridden": {Type: tc.typeName},
+					"other":      {Type: "string"},
+				},
+			})
+			if tc.file {
+				bun.RequiredExtensions = append(bun.RequiredExtensions, cnab.FileParameterExtensionKey)
+				bun.Definitions["overridden"].ContentEncoding = "base64"
+				require.NoError(t, p.FileSystem.WriteFile("/state", []byte("manual"), 0600))
+			}
+
+			var lookups []string
+			p.Installations = parameterSourceOutputProvider{
+				getLastOutput: func(_ context.Context, _, _, name string) (storage.Output, error) {
+					lookups = append(lookups, name)
+					if name == "overridden" {
+						return storage.Output{}, storageError
+					}
+					return storage.Output{Value: []byte("from-source")}, tc.otherError
+				},
+			}
+
+			got, err := p.finalizeParameters(context.Background(), storage.NewInstallation("dev", "app"), bun, cnab.ActionInstall, map[string]string{"overridden": tc.raw})
+			assert.Equal(t, []string{"other"}, lookups, "only parameters without overrides should resolve their sources")
+			switch {
+			case tc.otherError != nil:
+				assert.ErrorIs(t, err, tc.otherError)
+			case tc.invalid:
+				require.ErrorContains(t, err, "unable to convert parameter's overridden value")
+			default:
+				require.NoError(t, err)
+				assert.Equal(t, map[string]interface{}{"overridden": tc.want, "other": "from-source"}, got)
+			}
 		})
 	}
 }

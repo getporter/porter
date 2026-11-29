@@ -649,7 +649,7 @@ func (p *Porter) ParametersApply(ctx context.Context, o ApplyOptions) error {
 // of parameters that are defined in proper Go types, and not strings.
 func (p *Porter) finalizeParameters(ctx context.Context, installation storage.Installation, bun cnab.ExtendedBundle, action string, params map[string]string) (map[string]interface{}, error) {
 	mergedParams := make(secrets.Set, len(params))
-	paramSources, err := p.resolveParameterSources(ctx, bun, installation)
+	paramSources, err := p.resolveParameterSources(ctx, bun, installation, params)
 	if err != nil {
 		return nil, err
 	}
@@ -756,7 +756,7 @@ func (p *Porter) getUnconvertedValueFromRaw(b cnab.ExtendedBundle, def *definiti
 	return rawValue, nil
 }
 
-func (p *Porter) resolveParameterSources(ctx context.Context, bun cnab.ExtendedBundle, installation storage.Installation) (secrets.Set, error) {
+func (p *Porter) resolveParameterSources(ctx context.Context, bun cnab.ExtendedBundle, installation storage.Installation, overrides map[string]string) (secrets.Set, error) {
 	ctx, span := tracing.StartSpan(ctx)
 	defer span.EndSpan()
 
@@ -773,6 +773,9 @@ func (p *Porter) resolveParameterSources(ctx context.Context, bun cnab.ExtendedB
 
 	values := secrets.Set{}
 	for parameterName, parameterSource := range parameterSources {
+		if _, overridden := overrides[parameterName]; overridden {
+			continue
+		}
 		span.Debugf("Resolving parameter source %s", parameterName)
 		for _, rawSource := range parameterSource.ListSourcesByPriority() {
 			var installationName string
