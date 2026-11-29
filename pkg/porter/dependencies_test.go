@@ -3,12 +3,14 @@ package porter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"get.porter.sh/porter/pkg/cnab"
 	cnabtooci "get.porter.sh/porter/pkg/cnab/cnab-to-oci"
 	depsv1ext "get.porter.sh/porter/pkg/cnab/extensions/dependencies/v1"
 	v2ext "get.porter.sh/porter/pkg/cnab/extensions/dependencies/v2"
+	cnabprovider "get.porter.sh/porter/pkg/cnab/provider"
 	"get.porter.sh/porter/pkg/config"
 	"get.porter.sh/porter/pkg/storage"
 	"github.com/cnabio/cnab-go/bundle"
@@ -500,8 +502,8 @@ func TestRunDependencyV2_Uninstall_NotFoundIsANoOp(t *testing.T) {
 // dependencies (see action.go, uninstall.go), never runDependencyv2 called
 // directly -- still records a reference when installing a new parent that
 // reuses an already-installed shared v2 dependency. sharedActionResolver
-// makes Execute return before ever reaching runDependencyv2 in this case,
-// since the dependency's own install action must not be re-run.
+// skips that dependency's own install action, so Execute must record the
+// reference without calling runDependencyv2 for it.
 func TestExecute_V2Install_ReusingSharedDependency_RecordsReference(t *testing.T) {
 	t.Parallel()
 
@@ -621,4 +623,105 @@ func TestFinalizeExecute_UnconditionalDeleteForV1(t *testing.T) {
 
 	_, err = p.Installations.GetInstallation(ctx, "", "myinfra-db")
 	require.ErrorIs(t, err, storage.ErrNotFound{}, "expected the v1 dependency installation to be deleted unconditionally")
+}
+
+type dependencyExecutionRecorder struct {
+	cnabprovider.CNABProvider
+	execute func(context.Context, cnabprovider.ActionArguments) error
+}
+
+func (r dependencyExecutionRecorder) Execute(ctx context.Context, args cnabprovider.ActionArguments) error {
+	return r.execute(ctx, args)
+}
+
+func TestExecute_ContinuesAfterSharedDependency(t *testing.T) {
+	t.Parallel()
+
+	for _, action := range []string{cnab.ActionInstall, cnab.ActionUninstall} {
+		for _, fail := range []bool{false, true} {
+			name := action + "/success"
+			if fail {
+				name = action + "/execution-error"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				ctx := context.Background()
+				p := NewTestPorter(t)
+				defer p.Close()
+
+				parent := storage.NewInstallation("dev", "parent")
+				var opts BundleAction = NewInstallOptions()
+				if action == cnab.ActionUninstall {
+					opts = NewUninstallOptions()
+				}
+				opts.GetOptions().Namespace = parent.Namespace
+				opts.GetOptions().Name = parent.Name
+				e := newDependencyExecutionerFor(p, parent, opts)
+				e.parentArgs.Run.Action = action
+
+				for _, alias := range []string{"shared-first", "shared-last"} {
+					p.TestInstallations.CreateInstallation(storage.NewInstallation("dev", alias), func(i *storage.Installation) {
+						i.SetLabel(sharingGroupLabel, "group1")
+						i.Status.Installed = &now
+						i.AddReference("dev/other-parent", alias)
+						if action == cnab.ActionUninstall {
+							i.AddReference(parent.String(), alias)
+						}
+					})
+				}
+				p.TestInstallations.CreateInstallation(storage.NewInstallation("dev", "parent-worker"))
+				ref, err := cnab.ParseOCIReference("example.com/worker:v1.0.0")
+				require.NoError(t, err)
+				e.deps = []*queuedDependency{
+					{DependencyLock: cnab.DependencyLock{Alias: "shared-first", SharingMode: true, SharingGroup: "group1"}},
+					{
+						DependencyLock: cnab.DependencyLock{Alias: "worker"},
+						BundleReference: cnab.BundleReference{Reference: ref, Definition: cnab.NewBundle(bundle.Bundle{
+							Name: "worker", Version: "1.0.0", SchemaVersion: "1.0.0",
+							InvocationImages: []bundle.InvocationImage{{BaseImage: bundle.BaseImage{Image: "example.com/worker-installer:v1.0.0", ImageType: "docker"}}},
+						})},
+					},
+					{DependencyLock: cnab.DependencyLock{Alias: "shared-last", SharingMode: true, SharingGroup: "group1"}},
+				}
+				executionError := errors.New("worker failed")
+				var executed []string
+				e.CNAB = dependencyExecutionRecorder{
+					CNABProvider: p.CNAB,
+					execute: func(_ context.Context, args cnabprovider.ActionArguments) error {
+						executed = append(executed, args.Installation.Name)
+						assert.Equal(t, "dev", args.Installation.Namespace)
+						assert.Equal(t, action, args.Run.Action)
+						assert.Equal(t, "worker", args.BundleReference.Definition.Name)
+						if fail {
+							return executionError
+						}
+						return nil
+					},
+				}
+
+				err = e.Execute(ctx)
+				if fail {
+					require.ErrorIs(t, err, executionError)
+				} else {
+					require.NoError(t, err)
+				}
+				assert.Equal(t, []string{"parent-worker"}, executed, "reusing a shared dependency must not skip the following dependency's action")
+				for _, alias := range []string{"shared-first", "shared-last"} {
+					i, err := p.Installations.GetInstallation(ctx, "dev", alias)
+					require.NoError(t, err)
+					assert.True(t, i.IsInstalled(), "the parent must not run the shared dependency's own lifecycle action")
+					want := []storage.InstallationReference{{Installation: "dev/other-parent", Dependency: alias}}
+					wantParentReference := action == cnab.ActionInstall
+					if fail && alias == "shared-last" {
+						// An execution failure must leave later dependencies untouched.
+						wantParentReference = action == cnab.ActionUninstall
+					}
+					if wantParentReference {
+						want = append(want, storage.InstallationReference{Installation: parent.String(), Dependency: alias})
+					}
+					assert.ElementsMatch(t, want, i.Status.References)
+				}
+			})
+		}
+	}
 }

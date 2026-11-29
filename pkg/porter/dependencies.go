@@ -118,7 +118,7 @@ func (e *dependencyExecutioner) Execute(ctx context.Context) error {
 					return err
 				}
 			}
-			return nil
+			continue
 		}
 		err := e.executeDependency(ctx, dep)
 		if err != nil {
@@ -165,7 +165,7 @@ func (e *dependencyExecutioner) checkSharedOutputs(ctx context.Context, dep *que
 
 // sharedActionResolver tries to localize if v2, and shared deps
 // then what actions should we take based off labels/action type/state
-// true means continue, false means stop
+// true means execute this dependency's action, false means skip its action.
 func (e *dependencyExecutioner) sharedActionResolver(ctx context.Context, dep *queuedDependency) bool {
 	depInstallation, err := e.Installations.GetInstallation(ctx, e.parentOpts.Namespace, dep.Alias)
 	if err != nil {
