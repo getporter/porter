@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"get.porter.sh/porter/pkg/experimental"
@@ -13,6 +14,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// The parallel inspect tests use the same immutable fixture tags. Publish each
+// fixture once so another setup cannot rewrite registry:2's digest links while
+// a test reads them. Only successful publications are shared between tests.
+var inspectFixtureMu sync.Mutex
+var publishedInspectFixtures = map[string]bool{}
 
 // TestInspectResolvesExistingInstallation verifies that porter inspect
 // --show-dependencies (#2627) resolves a v2 dependency to an
@@ -100,6 +107,13 @@ func TestInspectDoesNotResolveExistingInstallationAcrossNamespaces(t *testing.T)
 }
 
 func publishMySQLV2(ctx context.Context, p *porter.TestPorter) {
+	p.T().Helper()
+	inspectFixtureMu.Lock()
+	defer inspectFixtureMu.Unlock()
+	if publishedInspectFixtures["mysql"] {
+		return
+	}
+
 	bunDir, err := os.MkdirTemp("", "porter-mysqlv2-")
 	require.NoError(p.T(), err)
 	defer os.RemoveAll(bunDir)
@@ -117,6 +131,7 @@ func publishMySQLV2(ctx context.Context, p *porter.TestPorter) {
 
 	err = p.Publish(ctx, publishOpts)
 	require.NoError(p.T(), err)
+	publishedInspectFixtures["mysql"] = true
 }
 
 // installMySQLByReference installs the published mysql bundle into namespace
@@ -148,6 +163,13 @@ func installMySQLByReference(ctx context.Context, p *porter.TestPorter, namespac
 }
 
 func publishWordpressV2(ctx context.Context, p *porter.TestPorter) {
+	p.T().Helper()
+	inspectFixtureMu.Lock()
+	defer inspectFixtureMu.Unlock()
+	if publishedInspectFixtures["wordpressv2"] {
+		return
+	}
+
 	bunDir, err := os.MkdirTemp("", "porter-wordpressv2-")
 	require.NoError(p.T(), err)
 	defer os.RemoveAll(bunDir)
@@ -165,4 +187,5 @@ func publishWordpressV2(ctx context.Context, p *porter.TestPorter) {
 
 	err = p.Publish(ctx, publishOpts)
 	require.NoError(p.T(), err)
+	publishedInspectFixtures["wordpressv2"] = true
 }
