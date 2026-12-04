@@ -8,11 +8,14 @@ linters:
       rules:
         # Storage backends are plugins that implement plugins.StorageBackend. Only the
         # mongodb plugin may know about MongoDB, so that core stays backend-neutral.
+        # The deprecated storage protocol v3 is expressed in bson, so its
+        # compatibility layer is the exception. Remove it with support for v3.
         mongodb-driver:
           list-mode: lax
           files:
             - $all
             - "!**/pkg/storage/plugins/mongodb/**"
+            - "!**/pkg/storage/plugins/v3/**"
           deny:
             - pkg: go.mongodb.org/mongo-driver
               desc: only the mongodb storage plugin (pkg/storage/plugins/mongodb) may use the MongoDB driver
@@ -25,6 +28,11 @@ linters:
       - linters:
           - errcheck
         text: "Error return value of `.*(Close|Flush|fmt\\.F(print|println|printf)|os\\.(Setenv|Unsetenv|Remove|RemoveAll)).*` is not checked"
+      # Porter still supports the deprecated storage protocol v3 until it removes it, so
+      # its own use of the deprecated v3 packages and types is intended.
+      - linters:
+          - staticcheck
+        text: "SA1019: get.porter.sh/porter/pkg/storage/plugins/v3"
       # Porter is a user-facing CLI so error messages intentionally use capital letters
       # and terminal punctuation for readability. Disable ST1005 style enforcement.
       - linters:

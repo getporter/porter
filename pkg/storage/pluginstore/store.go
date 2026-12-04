@@ -9,7 +9,9 @@ import (
 	"get.porter.sh/porter/pkg/plugins/pluggable"
 	"get.porter.sh/porter/pkg/storage/plugins"
 	"get.porter.sh/porter/pkg/storage/plugins/protov4"
+	"get.porter.sh/porter/pkg/storage/plugins/v3"
 	"get.porter.sh/porter/pkg/tracing"
+	"github.com/hashicorp/go-plugin"
 )
 
 var _ io.Closer = &Store{}
@@ -47,8 +49,16 @@ func NewStoragePluginConfig() pluggable.PluginTypeConfig {
 			return c.Data.DefaultStoragePlugin
 		},
 		ProtocolVersion: plugins.PluginProtocolVersion,
+		// Storage plugins built for the deprecated protocol v3 still work
+		PreviousVersions: map[uint]plugin.Plugin{
+			v3PluginProtocolVersion: &v3.Plugin{},
+		},
 	}
 }
+
+// v3PluginProtocolVersion is the deprecated storage protocol that Porter still
+// supports so that existing storage plugins keep working.
+const v3PluginProtocolVersion = 3
 
 // Connect initializes the plugin for use.
 // The plugin itself is responsible for ensuring it was called.
@@ -70,16 +80,32 @@ func (s *Store) Connect(ctx context.Context) error {
 	}
 	s.conn = conn
 
-	backend, ok := conn.GetClient().(plugins.StorageBackend)
-	if !ok {
+	backend, err := backendFor(conn.GetClient())
+	if err != nil {
 		conn.Close(ctx)
 		s.conn = nil
-		return span.Error(fmt.Errorf("the interface (%T) exposed by the %s plugin was not plugins.StorageBackend", conn.GetClient(), conn))
+		return span.Error(fmt.Errorf("could not use the %s plugin: %w", conn, err))
+	}
+	if conn.NegotiatedVersion() == v3PluginProtocolVersion {
+		span.Warnf("The %s plugin uses the storage plugin protocol v3, which is deprecated and will be removed in a future release. Upgrade the plugin to a version that supports the storage plugin protocol v%d.", conn, plugins.PluginProtocolVersion)
 	}
 
 	s.backend = backend
 
 	return nil
+}
+
+// backendFor converts the client exposed by a storage plugin into a backend,
+// translating a plugin that speaks the deprecated protocol v3.
+func backendFor(client interface{}) (plugins.StorageBackend, error) {
+	switch c := client.(type) {
+	case plugins.StorageBackend:
+		return c, nil
+	case v3.StorageProtocol:
+		return v3.NewBackend(c), nil
+	default:
+		return nil, fmt.Errorf("the interface (%T) exposed by the plugin was not plugins.StorageBackend", client)
+	}
 }
 
 func (s *Store) Close() error {
