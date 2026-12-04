@@ -47,7 +47,7 @@ type PluginConnection struct {
 	pluginCmd *exec.Cmd
 
 	// pluginProtocol is a connection that supports the plugin protocol, such as
-	// plugins.SecretsProtocol or plugins.StorageProtocol
+	// plugins.SecretsProtocol or plugins.StorageBackend
 	pluginProtocol interface{}
 
 	// debugger is the optionally attached go debugger command.
@@ -130,6 +130,17 @@ func (c *PluginConnection) Start(ctx context.Context, pluginCfg io.Reader) error
 		Level:      hclog.Debug,
 		JSONFormat: true,
 	})
+	// Offer the older protocol versions that Porter can still use, when there are any
+	var versionedPlugins map[int]plugin.PluginSet
+	if len(c.pluginType.PreviousVersions) > 0 {
+		versionedPlugins = map[int]plugin.PluginSet{
+			int(c.pluginType.ProtocolVersion): {c.pluginType.Interface: c.pluginType.Plugin},
+		}
+		for version, p := range c.pluginType.PreviousVersions {
+			versionedPlugins[int(version)] = plugin.PluginSet{c.pluginType.Interface: p}
+		}
+	}
+
 	c.client = plugin.NewClient(&plugin.ClientConfig{
 		HandshakeConfig: plugin.HandshakeConfig{
 			ProtocolVersion:  c.pluginType.ProtocolVersion,
@@ -146,6 +157,7 @@ func (c *PluginConnection) Start(ctx context.Context, pluginCfg io.Reader) error
 		Plugins: map[string]plugin.Plugin{
 			c.pluginType.Interface: c.pluginType.Plugin,
 		},
+		VersionedPlugins: versionedPlugins,
 		Cmd:          c.pluginCmd,
 		Logger:       logger,
 		Stderr:       &errbuf,
@@ -191,9 +203,18 @@ func (c *PluginConnection) Start(ctx context.Context, pluginCfg io.Reader) error
 	return nil
 }
 
+// NegotiatedVersion is the protocol version that Porter and the plugin agreed to use.
+// It is zero until the plugin has started.
+func (c *PluginConnection) NegotiatedVersion() int {
+	if c.client == nil {
+		return 0
+	}
+	return c.client.NegotiatedVersion()
+}
+
 // GetClient returns the raw connection to the pluginProtocol.
 // This value should be cast to the plugin protocol interface,
-// such as plugins.StorageProtocol or plugins.SecretsProtocol.
+// such as plugins.StorageBackend or plugins.SecretsProtocol.
 func (c *PluginConnection) GetClient() interface{} {
 	return c.pluginProtocol
 }

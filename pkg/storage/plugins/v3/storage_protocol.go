@@ -1,4 +1,11 @@
-package plugins
+// Package v3 is the deprecated storage plugin protocol v3. It exposes MongoDB
+// concepts, such as bson filters and aggregation pipelines, to storage plugins.
+//
+// Deprecated: Storage protocol v3 is only supported so that existing storage
+// plugins keep working, by translating the domain-level storage protocol v4
+// into v3 calls. It will be removed in a future release. Storage plugins should
+// implement plugins.StorageBackend, the storage protocol v4.
+package v3
 
 import (
 	"context"
@@ -6,8 +13,9 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 )
 
-// StorageProtocol is the interface that storage plugins must implement.
-// This defines the protocol used to communicate with storage plugins.
+// StorageProtocol is the interface that v3 storage plugins implement.
+//
+// Deprecated: Implement plugins.StorageBackend instead.
 type StorageProtocol interface {
 	// EnsureIndex makes sure that the specified index exists as specified.
 	// If it does exist with a different definition, the index is recreated.
