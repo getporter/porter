@@ -1,16 +1,13 @@
-package mongodb
+package backend
 
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"regexp"
 
 	"get.porter.sh/porter/pkg/storage/plugins"
 	"get.porter.sh/porter/pkg/storage/plugins/protov4"
 	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -30,16 +27,58 @@ const (
 	collConfig        = "config"
 )
 
-// Backend implements the v4 domain-level storage protocol on top of the
-// connection managed by Store. Documents are persisted in the same shape as
-// the v3 protocol: the entity's JSON representation, stored as a bson document.
-type Backend struct {
-	*Store
+// DocStore is the document database that a Backend stores Porter's documents in.
+// Each operation is a MongoDB-style operation on a collection of bson documents.
+// An implementation reports a duplicate key as a gRPC status with the code
+// codes.AlreadyExists.
+type DocStore interface {
+	// Find the documents that match the filter.
+	Find(ctx context.Context, collection string, filter bson.M, opts FindOptions) ([]bson.Raw, error)
+
+	// Aggregate runs a pipeline and returns the resulting documents.
+	Aggregate(ctx context.Context, collection string, pipeline []bson.D) ([]bson.Raw, error)
+
+	// Insert new documents.
+	Insert(ctx context.Context, collection string, docs []interface{}) error
+
+	// Replace the document that matches the filter, inserting it when upsert is
+	// set and there isn't a match. Reports if a document was found.
+	Replace(ctx context.Context, collection string, filter bson.M, doc interface{}, upsert bool) (found bool, err error)
+
+	// Delete the first document that matches the filter, or every match when all is set.
+	// It isn't an error when nothing matches.
+	Delete(ctx context.Context, collection string, filter bson.M, all bool) error
+
+	// EnsureIndexes creates the indexes that don't exist yet.
+	EnsureIndexes(ctx context.Context, indexes []Index) error
 }
 
-// NewBackend creates a v4 backend that uses the specified mongodb store.
-func NewBackend(s *Store) *Backend {
-	return &Backend{Store: s}
+// FindOptions are the options for DocStore.Find.
+type FindOptions struct {
+	Sort  bson.D
+	Skip  int64
+	Limit int64
+}
+
+// Index on a collection.
+type Index struct {
+	Collection string
+	Keys       bson.D
+	Unique     bool
+}
+
+// Backend implements the v4 domain-level storage protocol on top of a DocStore.
+// Documents are persisted in the same shape as the v3 protocol: the entity's
+// JSON representation, stored as a bson document.
+type Backend struct {
+	store DocStore
+	name  string
+}
+
+// New creates a backend that persists documents with the specified store.
+// The name is reported to Porter as the name of the backend.
+func New(store DocStore, name string) *Backend {
+	return &Backend{store: store, name: name}
 }
 
 func (b *Backend) Info(ctx context.Context, req *protov4.InfoRequest) (*protov4.InfoResponse, error) {
@@ -49,17 +88,10 @@ func (b *Backend) Info(ctx context.Context, req *protov4.InfoRequest) (*protov4.
 	}, nil
 }
 
-// index on a collection.
-type index struct {
-	collection string
-	keys       bson.D
-	unique     bool
-}
-
 // Migrate ensures that the collections have the indexes that Porter queries
 // rely on.
 func (b *Backend) Migrate(ctx context.Context, req *protov4.MigrateRequest) (*protov4.MigrateResponse, error) {
-	indices := []index{
+	indices := []Index{
 		// query installations by a namespace (list) or namespace + name (get)
 		{collInstallations, bson.D{{Key: "namespace", Value: 1}, {Key: "name", Value: 1}}, true},
 		// query runs by installation (list)
@@ -82,37 +114,16 @@ func (b *Backend) Migrate(ctx context.Context, req *protov4.MigrateRequest) (*pr
 		{collWorkflows, bson.D{{Key: "namespace", Value: 1}, {Key: "_id", Value: 1}}, true},
 	}
 
-	if err := b.Connect(ctx); err != nil {
+	if err := b.store.EnsureIndexes(ctx, indices); err != nil {
 		return nil, err
-	}
-	ctx, cancel := context.WithTimeout(ctx, b.timeout)
-	defer cancel()
-
-	models := map[string][]mongo.IndexModel{}
-	for _, idx := range indices {
-		models[idx.collection] = append(models[idx.collection], mongo.IndexModel{
-			Keys:    idx.keys,
-			Options: options.Index().SetUnique(idx.unique),
-		})
-	}
-	for collection, m := range models {
-		if _, err := b.getCollection(collection).Indexes().CreateMany(ctx, m); err != nil {
-			return nil, mapError(fmt.Errorf("could not create the indexes on %s: %w", collection, err))
-		}
 	}
 	return &protov4.MigrateResponse{}, nil
 }
 
 func (b *Backend) Put(ctx context.Context, req *protov4.PutRequest) (*protov4.PutResponse, error) {
-	if err := b.Connect(ctx); err != nil {
-		return nil, err
-	}
-	ctx, cancel := context.WithTimeout(ctx, b.timeout)
-	defer cancel()
-
 	switch req.Mode {
 	case protov4.PutRequest_INSERT:
-		// Group by collection, preserving order, so that each collection gets a single InsertMany.
+		// Group by collection, preserving order, so that each collection gets a single insert.
 		grouped := map[string][]interface{}{}
 		for _, d := range req.Documents {
 			coll, err := collectionFor(d.Kind)
@@ -126,8 +137,8 @@ func (b *Backend) Put(ctx context.Context, req *protov4.PutRequest) (*protov4.Pu
 			grouped[coll] = append(grouped[coll], doc)
 		}
 		for coll, docs := range grouped {
-			if _, err := b.getCollection(coll).InsertMany(ctx, docs); err != nil {
-				return nil, mapError(err)
+			if err := b.store.Insert(ctx, coll, docs); err != nil {
+				return nil, err
 			}
 		}
 	case protov4.PutRequest_UPDATE, protov4.PutRequest_UPSERT:
@@ -141,11 +152,11 @@ func (b *Backend) Put(ctx context.Context, req *protov4.PutRequest) (*protov4.Pu
 			if err != nil {
 				return nil, err
 			}
-			res, err := b.getCollection(coll).ReplaceOne(ctx, keyFilter(d), doc, options.Replace().SetUpsert(upsert))
+			found, err := b.store.Replace(ctx, coll, keyFilter(d), doc, upsert)
 			if err != nil {
-				return nil, mapError(err)
+				return nil, err
 			}
-			if !upsert && res.MatchedCount == 0 {
+			if !upsert && !found {
 				return nil, status.Errorf(codes.NotFound, "%s not found", coll)
 			}
 		}
@@ -204,18 +215,13 @@ func (b *Backend) Remove(ctx context.Context, req *protov4.RemoveRequest) (*prot
 	if err != nil {
 		return nil, err
 	}
-	if err := b.Connect(ctx); err != nil {
-		return nil, err
-	}
-	ctx, cancel := context.WithTimeout(ctx, b.timeout)
-	defer cancel()
 
 	// Removing a document that doesn't exist is not an error, same as v3.
-	_, err = b.getCollection(coll).DeleteOne(ctx, getFilter(&protov4.GetRequest{
+	err = b.store.Delete(ctx, coll, getFilter(&protov4.GetRequest{
 		Kind: req.Kind, Id: req.Id, Namespace: req.Namespace, Name: req.Name,
-	}))
+	}), false)
 	if err != nil {
-		return nil, mapError(err)
+		return nil, err
 	}
 	return &protov4.RemoveResponse{}, nil
 }
@@ -224,22 +230,16 @@ func (b *Backend) Remove(ctx context.Context, req *protov4.RemoveRequest) (*prot
 // outputs. MongoDB has no multi-collection atomicity here, so a failure
 // partway through can leave orphaned child documents, as in v3.
 func (b *Backend) RemoveInstallation(ctx context.Context, req *protov4.RemoveInstallationRequest) (*protov4.RemoveInstallationResponse, error) {
-	if err := b.Connect(ctx); err != nil {
-		return nil, err
-	}
-	ctx, cancel := context.WithTimeout(ctx, b.timeout)
-	defer cancel()
-
 	ref := req.Installation
-	_, err := b.getCollection(collInstallations).DeleteOne(ctx, bson.M{"namespace": ref.Namespace, "name": ref.Installation})
+	err := b.store.Delete(ctx, collInstallations, bson.M{"namespace": ref.Namespace, "name": ref.Installation}, false)
 	if err != nil {
-		return nil, mapError(err)
+		return nil, err
 	}
 
 	children := bson.M{"namespace": ref.Namespace, "installation": ref.Installation}
 	for _, coll := range []string{collRuns, collResults, collOutputs} {
-		if _, err := b.getCollection(coll).DeleteMany(ctx, children); err != nil {
-			return nil, mapError(err)
+		if err := b.store.Delete(ctx, coll, children, true); err != nil {
+			return nil, err
 		}
 	}
 	return &protov4.RemoveInstallationResponse{}, nil
@@ -278,10 +278,12 @@ func (b *Backend) GetActiveRuns(ctx context.Context, req *protov4.InstallationRe
 			"as":           "results",
 		}}},
 		// A run is active if none of its results (including zero results)
-		// has reached a terminal status.
-		{{Key: "$match", Value: bson.M{
-			"results.status": bson.M{"$nin": []string{"succeeded", "failed", "canceled"}},
-		}}},
+		// has reached a terminal status. This is a $nin, written as one $ne for
+		// each status, because the storage protocol v3 can't carry a list of
+		// plain values in a pipeline.
+		{{Key: "$match", Value: bson.M{"results.status": bson.M{"$ne": "succeeded"}}}},
+		{{Key: "$match", Value: bson.M{"results.status": bson.M{"$ne": "failed"}}}},
+		{{Key: "$match", Value: bson.M{"results.status": bson.M{"$ne": "canceled"}}}},
 		{{Key: "$project", Value: bson.M{"results": 0}}},
 	}, nil)
 }
@@ -315,13 +317,8 @@ func (b *Backend) InsertOutputs(ctx context.Context, req *protov4.InsertOutputsR
 	if len(docs) == 0 {
 		return &protov4.InsertOutputsResponse{}, nil
 	}
-	if err := b.Connect(ctx); err != nil {
+	if err := b.store.Insert(ctx, collOutputs, docs); err != nil {
 		return nil, err
-	}
-	ctx, cancel := context.WithTimeout(ctx, b.timeout)
-	defer cancel()
-	if _, err := b.getCollection(collOutputs).InsertMany(ctx, docs); err != nil {
-		return nil, mapError(err)
 	}
 	return &protov4.InsertOutputsResponse{}, nil
 }
@@ -434,41 +431,24 @@ type query struct {
 }
 
 func (b *Backend) find(ctx context.Context, kind protov4.Kind, q query) (*protov4.ListResponse, error) {
-	if err := b.Connect(ctx); err != nil {
-		return nil, err
-	}
-	ctx, cancel := context.WithTimeout(ctx, b.timeout)
-	defer cancel()
-
-	opts := options.Find()
-	if q.sort != nil {
-		opts.SetSort(q.sort)
-	}
-	if q.skip > 0 {
-		opts.SetSkip(q.skip)
-	}
-	if q.limit > 0 {
-		opts.SetLimit(q.limit)
-	}
 	if q.filter == nil {
 		q.filter = bson.M{}
 	}
 
-	cur, err := b.getCollection(q.collection).Find(ctx, q.filter, opts)
+	raws, err := b.store.Find(ctx, q.collection, q.filter, FindOptions{Sort: q.sort, Skip: q.skip, Limit: q.limit})
 	if err != nil {
-		return nil, mapError(err)
+		return nil, err
 	}
-	defer cur.Close(ctx)
 
 	resp := &protov4.ListResponse{}
-	for cur.Next(ctx) {
-		doc, err := rawToDocument(kind, cur.Current)
+	for _, raw := range raws {
+		doc, err := rawToDocument(kind, raw)
 		if err != nil {
 			return nil, err
 		}
 		resp.Documents = append(resp.Documents, doc)
 	}
-	return resp, mapError(cur.Err())
+	return resp, nil
 }
 
 func (b *Backend) findOne(ctx context.Context, kind protov4.Kind, q query) (*protov4.GetResponse, error) {
@@ -486,21 +466,13 @@ func (b *Backend) findOne(ctx context.Context, kind protov4.Kind, q query) (*pro
 // aggregate runs a pipeline. The optional unwrap function selects the document
 // to return from each pipeline result.
 func (b *Backend) aggregate(ctx context.Context, kind protov4.Kind, collection string, pipeline []bson.D, unwrap func(bson.Raw) (bson.Raw, error)) (*protov4.ListResponse, error) {
-	if err := b.Connect(ctx); err != nil {
+	raws, err := b.store.Aggregate(ctx, collection, pipeline)
+	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, b.timeout)
-	defer cancel()
-
-	cur, err := b.getCollection(collection).Aggregate(ctx, pipeline)
-	if err != nil {
-		return nil, mapError(err)
-	}
-	defer cur.Close(ctx)
 
 	resp := &protov4.ListResponse{}
-	for cur.Next(ctx) {
-		raw := cur.Current
+	for _, raw := range raws {
 		if unwrap != nil {
 			if raw, err = unwrap(raw); err != nil {
 				return nil, err
@@ -512,7 +484,7 @@ func (b *Backend) aggregate(ctx context.Context, kind protov4.Kind, collection s
 		}
 		resp.Documents = append(resp.Documents, doc)
 	}
-	return resp, mapError(cur.Err())
+	return resp, nil
 }
 
 func collectionFor(kind protov4.Kind) (string, error) {
@@ -606,21 +578,4 @@ func rawToDocument(kind protov4.Kind, raw bson.Raw) (*protov4.Document, error) {
 		ResultId:     str("resultId"),
 		Json:         data,
 	}, nil
-}
-
-// mapError converts mongodb errors to gRPC status errors.
-func mapError(err error) error {
-	switch {
-	case err == nil:
-		return nil
-	case mongo.IsDuplicateKeyError(err):
-		return status.Error(codes.AlreadyExists, err.Error())
-	case err == mongo.ErrNoDocuments:
-		return status.Error(codes.NotFound, err.Error())
-	default:
-		if _, ok := status.FromError(err); ok {
-			return err
-		}
-		return fmt.Errorf("mongodb: %w", err)
-	}
 }

@@ -21,7 +21,7 @@ var (
 // mongodb instance that saves data to a temporary directory.
 type TestStoragePlugin struct {
 	store    *mongodb.Store
-	backend  *mongodb.Backend
+	backend  plugins.StorageBackend
 	tc       *portercontext.TestContext
 	database string
 }
@@ -214,4 +214,13 @@ func (s *TestStoragePlugin) FindDependencyCandidates(ctx context.Context, req *p
 		return nil, err
 	}
 	return s.backend.FindDependencyCandidates(ctx, req)
+}
+
+// Store connects, when necessary, and returns the underlying mongodb store, for
+// tests that need to talk to the database in a different way than the backend.
+func (s *TestStoragePlugin) Store(ctx context.Context) (*mongodb.Store, error) {
+	if err := s.Connect(ctx); err != nil {
+		return nil, err
+	}
+	return s.store, nil
 }
