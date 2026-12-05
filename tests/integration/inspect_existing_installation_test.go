@@ -14,6 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// These tests publish the same registry tags and must run sequentially.
+
 // TestInspectResolvesExistingInstallation verifies that porter inspect
 // --show-dependencies (#2627) resolves a v2 dependency to an
 // already-installed, compatible installation instead of pulling a new
@@ -21,7 +23,6 @@ import (
 // group, no bundle interface, and the candidate installation is in the same
 // namespace.
 func TestInspectResolvesExistingInstallation(t *testing.T) {
-	t.Parallel()
 	p := porter.NewTestPorter(t)
 	defer p.Close()
 	ctx := p.SetupIntegrationTest()
@@ -65,7 +66,6 @@ func TestInspectResolvesExistingInstallation(t *testing.T) {
 // different namespace than the one being inspected is not reused, so the
 // dependency is pulled as a new bundle instead (#2627's namespace scoping).
 func TestInspectDoesNotResolveExistingInstallationAcrossNamespaces(t *testing.T) {
-	t.Parallel()
 	p := porter.NewTestPorter(t)
 	defer p.Close()
 	ctx := p.SetupIntegrationTest()
