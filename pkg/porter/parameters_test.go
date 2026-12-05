@@ -909,7 +909,7 @@ func TestRuntime_ResolveParameterSources(t *testing.T) {
 	cr = r.TestInstallations.CreateResult(c.NewResult(cnab.StatusSucceeded))
 	r.TestInstallations.CreateOutput(cr.NewOutput("bar", []byte("bar value")))
 
-	got, err := r.resolveParameterSources(context.Background(), bun, i)
+	got, err := r.resolveParameterSources(context.Background(), bun, i, nil)
 	require.NoError(t, err, "resolveParameterSources failed")
 
 	want := secrets.Set{
