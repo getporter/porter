@@ -110,3 +110,4 @@ and we will add you. **All** contributors belong here. 💯
 - [Arunesh Dwivedi](https://github.com/AruneshDwivedi)
 - [Michael Holland](https://github.com/mstephenholl)
 - [Muhammad Mehdi](https://github.com/mehdipanjwani7-glitch)
+- [NginxL](https://github.com/NginxL)
