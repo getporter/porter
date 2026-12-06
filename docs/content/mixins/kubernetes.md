@@ -46,6 +46,10 @@ porter mixin install kubernetes --version $VERSION --url https://github.com/getp
 
 ### Mixin Actions Syntax
 
+During `porter build`, Porter copies the files from your bundle directory (excluding entries in [`.dockerignore`](/docs/bundle/dockerignore/)) into `/cnab/app` inside the bundle image and sets `/cnab/app` as the container's working directory (`WORKDIR`), as required by the [CNAB specification](https://cnab.io).
+
+Because actions run with `/cnab/app` as the working directory, prefer **relative paths** (such as `manifests/hello`) in `manifests` rather than hardcoding `/cnab/app/manifests/hello`. Both relative and absolute paths are supported by the mixin, and relative paths keep `porter.yaml` decoupled from the internal container layout. To exclude files from the bundle image or customize where files are copied, use [`.dockerignore`](/docs/bundle/dockerignore/) or a [custom Dockerfile](/docs/bundle/custom-dockerfile/) (`dockerfile: template.Dockerfile`).
+
 #### Install Action
 
 ```yaml
@@ -53,21 +57,19 @@ install:
   - kubernetes:
       description: "Install Hello World App"
       manifests:
-        - /cnab/app/manifests/hello
+        - manifests/hello
       wait: true
-
 ```
 
-#### Install Upgrade Action
+#### Upgrade Action
 
 ```yaml
 upgrade:
   - kubernetes:
       description: "Upgrade Hello World App"
       manifests:
-        - /cnab/app/manifests/hello
+        - manifests/hello
       wait: true
-
 ```
 
 #### Uninstall Action
@@ -77,9 +79,8 @@ uninstall:
   - kubernetes:
       description: "Uninstall Hello World App"
       manifests:
-        - /cnab/app/manifests/hello
+        - manifests/hello
       wait: true
-
 ```
 
 #### Outputs

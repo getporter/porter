@@ -62,6 +62,8 @@ uninstall:
         - uninstall
 ```
 
+During `porter build`, Porter copies the files in your bundle directory into `/cnab/app` inside the bundle image—the working directory required by the [CNAB specification](https://cnab.io). Relative paths in `porter.yaml` (such as `foo/name.txt` or `./helpers.sh`) are resolved relative to `/cnab/app`, so you do not need to hardcode `/cnab/app` when authoring a bundle. See [Bundle Files and Paths](/docs/development/authoring-a-bundle/create-a-bundle/#bundle-files-and-paths) and [Custom Dockerfile](/docs/bundle/custom-dockerfile/) for details on which files are copied and how to customize them.
+
 ## Next Steps
 
 - Learn more about Bundles - TODO

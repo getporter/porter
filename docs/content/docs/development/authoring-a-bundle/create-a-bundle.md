@@ -21,6 +21,7 @@ You must [install Porter], and optionally can use the [Porter Visual Studio Code
   - [Use Mixins](#use-mixins)
   - [Use a Custom Dockerfile](#use-a-custom-dockerfile)
 - [Customize the Install Action](#customize-the-install-action)
+  - [Bundle Files and Paths](#bundle-files-and-paths)
 - [Test Your Bundle](#test-your-bundle)
 - [Publish Your Bundle](#publish-your-bundle)
 - [Use the Published Bundle](#use-the-published-bundle)
@@ -123,6 +124,22 @@ Bundles actions should be idempotent, meaning an action can be repeated without 
 A user of your bundle should be able to re-run install/upgrade/uninstall multiple times in a row, perhaps because the bundle failed half-way through when run the first time.
 Make sure that your commands gracefully handle resources already existing in the install and upgrade actions, and handles already deleted resources in the uninstall action.
 Some mixins, like the exec mixin, have [built-in support for error handling][ignore-errors] and ignoring errors in certain circumstances.
+
+### Bundle Files and Paths
+
+When you run `porter build`, Porter automatically copies all files from your bundle directory into `/cnab/app` inside the bundle image, except:
+
+- Files excluded by [`.dockerignore`](/docs/bundle/dockerignore/)
+- `porter.yaml` and `.cnab/`, which Porter copies and manages separately in `/cnab`
+
+The `/cnab/app` path is required by the [CNAB specification](https://cnab.io) and is set as the container's working directory (`WORKDIR`).
+You do not need to hardcode `/cnab/app` in `porter.yaml`:
+
+- Commands and mixins (including the [exec](/mixins/exec/) and [kubernetes](/mixins/kubernetes/) mixins) run from `/cnab/app`, so relative paths like `./helpers.sh` or `manifests/hello` work directly.
+- Relative `path` values in `parameters`, `credentials`, `outputs`, and `state` are automatically resolved relative to `/cnab/app`.
+
+To exclude development-only files from the bundle image, add them to [`.dockerignore`](/docs/bundle/dockerignore/).
+To control exactly which files are copied and where they go in the image, configure a [custom Dockerfile](#use-a-custom-dockerfile) (`dockerfile: template.Dockerfile`) and copy files into `${BUNDLE_DIR}`.
 
 ## Test Your Bundle
 
