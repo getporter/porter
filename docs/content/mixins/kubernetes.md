@@ -46,9 +46,9 @@ porter mixin install kubernetes --version $VERSION --url https://github.com/getp
 
 ### Mixin Actions Syntax
 
-During `porter build`, Porter copies the files from your bundle directory (excluding entries in [`.dockerignore`](/docs/bundle/dockerignore/)) into `/cnab/app` inside the bundle image and sets `/cnab/app` as the container's working directory (`WORKDIR`), as required by the [CNAB specification](https://cnab.io).
+During `porter build`, Porter copies the files from your bundle directory (excluding entries in [`.dockerignore`](/docs/bundle/dockerignore/)) into `/cnab/app` inside the bundle image—the directory required by the [CNAB specification](https://cnab.io)—and sets `WORKDIR /cnab/app` in the generated Dockerfile.
 
-Because actions run with `/cnab/app` as the working directory, prefer **relative paths** (such as `manifests/hello`) in `manifests` rather than hardcoding `/cnab/app/manifests/hello`. Both relative and absolute paths are supported by the mixin, and relative paths keep `porter.yaml` decoupled from the internal container layout. To exclude files from the bundle image or customize where files are copied, use [`.dockerignore`](/docs/bundle/dockerignore/) or a [custom Dockerfile](/docs/bundle/custom-dockerfile/) (`dockerfile: template.Dockerfile`).
+Because Porter runs bundle actions with `/cnab/app` as the working directory, prefer **relative paths** (such as `manifests/hello`) in `manifests` rather than hardcoding `/cnab/app/manifests/hello`. Both relative and absolute paths are supported by the mixin, and relative paths keep `porter.yaml` decoupled from the internal container layout. To exclude files from the bundle image, use [`.dockerignore`](/docs/bundle/dockerignore/); to install extra tools or copy additional files into custom locations, use a [custom Dockerfile](/docs/bundle/custom-dockerfile/) (`dockerfile: template.Dockerfile` for additive template customization, or `dockerfileMode: raw` for full control over which files are copied).
 
 #### Install Action
 

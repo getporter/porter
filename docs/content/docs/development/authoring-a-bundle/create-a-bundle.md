@@ -132,14 +132,15 @@ When you run `porter build`, Porter automatically copies all files from your bun
 - Files excluded by [`.dockerignore`](/docs/bundle/dockerignore/)
 - `porter.yaml` and `.cnab/`, which Porter copies and manages separately in `/cnab`
 
-The `/cnab/app` path is required by the [CNAB specification](https://cnab.io) and is set as the container's working directory (`WORKDIR`).
+The `/cnab/app` directory is required by the [CNAB specification](https://cnab.io), and Porter's generated Dockerfile sets it as the container's working directory (`WORKDIR`).
 You do not need to hardcode `/cnab/app` in `porter.yaml`:
 
 - Commands and mixins (including the [exec](/mixins/exec/) and [kubernetes](/mixins/kubernetes/) mixins) run from `/cnab/app`, so relative paths like `./helpers.sh` or `manifests/hello` work directly.
 - Relative `path` values in `parameters`, `credentials`, `outputs`, and `state` are automatically resolved relative to `/cnab/app`.
 
-To exclude development-only files from the bundle image, add them to [`.dockerignore`](/docs/bundle/dockerignore/).
-To control exactly which files are copied and where they go in the image, configure a [custom Dockerfile](#use-a-custom-dockerfile) (`dockerfile: template.Dockerfile`) and copy files into `${BUNDLE_DIR}`.
+To exclude files from the bundle image, add them to [`.dockerignore`](/docs/bundle/dockerignore/).
+To install additional tools or copy extra files into specific locations, use a [custom Dockerfile template](#use-a-custom-dockerfile) (`dockerfile: template.Dockerfile`), keeping in mind that Porter still appends its default copy of non-ignored bundle directory files into `${BUNDLE_DIR}`.
+For full control over the image without Porter's automatic copy step, set [`dockerfileMode: raw`](/docs/bundle/custom-dockerfile/#full-control-over-the-dockerfile).
 
 ## Test Your Bundle
 

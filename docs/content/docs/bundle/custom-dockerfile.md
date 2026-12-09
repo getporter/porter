@@ -287,7 +287,7 @@ COPY myfile /home/${BUNDLE_USER}/
 
 ## BUNDLE_DIR
 
-The **BUNDLE_DIR** argument, declared in the [PORTER_INIT](#porter_init) section, is the path to the bundle directory inside the bundle image (`/cnab/app`, as required by the [CNAB specification](https://cnab.io), and set as the container's `WORKDIR`).
+The **BUNDLE_DIR** argument, declared in the [PORTER_INIT](#porter_init) section, is the path to the bundle directory inside the bundle image (`/cnab/app`, required by the [CNAB specification](https://cnab.io); Porter's generated Dockerfile also sets `WORKDIR ${BUNDLE_DIR}`).
 You may then use this when copying files from your bundle source directory to the bundle's working directory.
 We strongly recommend that you always use this variable and do not copy files into directories outside BUNDLE_DIR.
 If you do, you are responsible for setting the file permissions so that the bundle's user ([BUNDLE_USER](#bundle_user)) and the bundle's group (root) have the same permissions.
