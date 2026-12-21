@@ -22,7 +22,7 @@ func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 	ctx, span := tracing.StartSpan(ctx)
 	defer span.EndSpan()
 
-	if !p.Config.IsFeatureEnabled(experimental.FlagDependenciesV2) {
+	if !p.IsFeatureEnabled(experimental.FlagDependenciesV2) {
 		return span.Error(fmt.Errorf("running a workflow requires the %s experimental feature to be enabled", experimental.DependenciesV2))
 	}
 	if err := w.Validate(); err != nil {
