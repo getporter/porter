@@ -1,0 +1,27 @@
+schemaVersion: 1.1.0
+name: workflow-producer
+version: 0.1.0
+registry: "localhost:5000"
+
+mixins:
+  - exec
+
+install:
+  - exec:
+      command: ./helpers.sh
+      arguments:
+        - install
+
+uninstall:
+  - exec:
+      command: echo
+      arguments:
+        - "uninstalled workflow-producer"
+
+outputs:
+  - name: ip
+    description: "The address that a consumer should connect to"
+    type: string
+    applyTo:
+      - install
+    path: /cnab/app/outputs/ip
