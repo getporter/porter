@@ -54,7 +54,10 @@ func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 	for _, stage := range w.Stages {
 		for _, id := range stage.SortedJobIDs() {
 			if err := p.runWorkflowJob(ctx, &w, stage.Jobs[id]); err != nil {
-				return span.Error(p.failWorkflow(ctx, &w, id, err))
+				// Record the failure even when the run was canceled
+				saveCtx, cancel := detachedContext(ctx)
+				defer cancel()
+				return span.Error(p.failWorkflow(saveCtx, &w, id, err))
 			}
 		}
 	}
@@ -135,6 +138,17 @@ func (p *Porter) jobProducesOutput(ctx context.Context, w storage.Workflow, ref 
 	return ok && declared.AppliesTo(producer.Action), nil
 }
 
+// workflowSaveTimeout bounds how long saving status can take after the
+// context that ran a workflow has ended.
+const workflowSaveTimeout = 30 * time.Second
+
+// detachedContext returns a context that keeps the values of ctx, such as
+// its trace, but isn't canceled with it, so that status can still be saved
+// after a workflow is canceled or reaches its deadline.
+func detachedContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), workflowSaveTimeout)
+}
+
 // failWorkflow records that a job failed, and with it the workflow. Jobs
 // that have not run yet are left pending. The job's error is returned, along
 // with any error from saving the status.
@@ -183,8 +197,10 @@ func (p *Porter) runWorkflowJob(ctx context.Context, w *storage.Workflow, job st
 	}
 
 	execErr := p.CNAB.Execute(ctx, args)
-	// Record the results even when the run failed, so that a failure can be investigated
-	if err := p.recordJobResults(ctx, w, job.ID, args.Run.ID); err != nil {
+	// Record the results even when the run failed or was canceled, so that a failure can be investigated
+	resultsCtx, cancel := detachedContext(ctx)
+	defer cancel()
+	if err := p.recordJobResults(resultsCtx, w, job.ID, args.Run.ID); err != nil {
 		return errors.Join(execErr, err)
 	}
 	if execErr != nil {

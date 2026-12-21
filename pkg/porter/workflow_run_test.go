@@ -169,6 +169,31 @@ func TestPorter_RunWorkflow(t *testing.T) {
 		assert.Equal(t, cnab.StatusPending, got.Status.Jobs["01A"].Status)
 	})
 
+	t.Run("records the failure when the run is canceled", func(t *testing.T) {
+		w := workflowOf([]storage.Job{workflowJob("01MYSQL", "mysql")})
+		p, f := newWorkflowTestPorter(t, bundlesFor(t, w))
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		f.onRun = func(args cnabprovider.ActionArguments) error {
+			require.NoError(t, p.Installations.InsertResult(ctx, storage.Result{
+				SchemaVersion: storage.DefaultInstallationSchemaVersion,
+				ID:            "01RESULT", Namespace: "dev", Installation: "mysql",
+				RunID: args.Run.ID, Status: cnab.StatusFailed,
+			}))
+			cancel()
+			return context.Canceled
+		}
+
+		err := p.RunWorkflow(runCtx, w)
+
+		require.ErrorIs(t, err, context.Canceled)
+		got, err := p.Workflows.GetWorkflow(ctx, w.Namespace, w.ID)
+		require.NoError(t, err)
+		assert.Equal(t, cnab.StatusFailed, got.Status.Status, "a canceled workflow must not be left running")
+		assert.Equal(t, cnab.StatusFailed, got.Status.Jobs["01MYSQL"].Status)
+		assert.Equal(t, "01RESULT", got.Status.Jobs["01MYSQL"].ResultID, "the result should be recorded even when the run is canceled")
+	})
+
 	t.Run("skips a job that is already up-to-date", func(t *testing.T) {
 		skipped := workflowJob("01B", "db")
 		skipped.Action = storage.JobActionSkip
