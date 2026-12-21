@@ -72,7 +72,8 @@
       "inspect_bundle_interface_test",
       "inspect_existing_installation_test",
       "lock_installations_test",
-      "reconcile_test"
+      "reconcile_test",
+      "workflow_test"
     ]
   }
 ]
