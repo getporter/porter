@@ -85,7 +85,7 @@ func New(store DocStore, name string) *Backend {
 func (b *Backend) Info(ctx context.Context, req *protov4.InfoRequest) (*protov4.InfoResponse, error) {
 	return &protov4.InfoResponse{
 		ProtocolVersion: plugins.PluginProtocolVersionV4,
-		Backend:         "mongodb",
+		Backend:         b.name,
 	}, nil
 }
 

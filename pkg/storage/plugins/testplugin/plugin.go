@@ -224,3 +224,12 @@ func (s *TestStoragePlugin) Store(ctx context.Context) (*mongodb.Store, error) {
 	}
 	return s.store, nil
 }
+
+// URL connects, when necessary, and returns the connection string of the test
+// database, for tests that run a plugin that connects to the database itself.
+func (s *TestStoragePlugin) URL(ctx context.Context) (string, error) {
+	if err := s.Connect(ctx); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("mongodb://localhost:27017/%s?connect=direct", s.database), nil
+}
