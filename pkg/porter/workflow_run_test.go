@@ -14,6 +14,7 @@ import (
 	"get.porter.sh/porter/pkg/storage"
 	"github.com/cnabio/cnab-go/bundle"
 	"github.com/cnabio/cnab-go/bundle/definition"
+	"github.com/cnabio/cnab-go/secrets/host"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -266,6 +267,58 @@ func TestPorter_RunWorkflow(t *testing.T) {
 
 		require.ErrorContains(t, err, "job 01APP requires cache")
 		require.Empty(t, f.ran, "the db job must not run when the app job can never run")
+	})
+
+	t.Run("does not save sensitive literals in the workflow", func(t *testing.T) {
+		app := workflowJob("01APP", "app")
+		app.Installation.Parameters.Parameters = secrets.StrategyList{
+			{Name: "conn", Source: secrets.Source{Strategy: host.SourceValue, Hint: "hunter2"}},
+			{Name: "color", Source: secrets.Source{Strategy: host.SourceValue, Hint: "blue"}},
+		}
+		app.Credentials = secrets.StrategyList{
+			{Name: "token", Source: secrets.Source{Strategy: host.SourceValue, Hint: "abc123"}},
+			{Name: "kubeconfig", Source: secrets.Source{Strategy: host.SourceEnv, Hint: "KUBECONFIG"}},
+		}
+		w := workflowOf([]storage.Job{app})
+		bundles := bundlesFor(t, w)
+		appRef, _, err := app.Installation.Bundle.GetBundleReference()
+		require.NoError(t, err)
+		appBundle := markParamSensitive(bundleWithStringParam("app", "conn"), "conn")
+		appBundle.Parameters["color"] = bundle.Parameter{Definition: "string", Destination: &bundle.Location{EnvironmentVariable: "COLOR"}}
+		bundles[appRef.String()] = appBundle
+		p, f := newWorkflowTestPorter(t, bundles)
+
+		require.NoError(t, p.RunWorkflow(ctx, w))
+
+		saved, err := p.Workflows.GetWorkflow(ctx, w.Namespace, w.ID)
+		require.NoError(t, err)
+		job := saved.Stages[0].Jobs["01APP"]
+		params := map[string]secrets.Source{}
+		for _, param := range job.Installation.Parameters.Parameters {
+			params[param.Name] = param.Source
+		}
+		assert.Equal(t, secrets.SourceSecret, params["conn"].Strategy, "a sensitive parameter should be saved as a reference")
+		assert.NotContains(t, params["conn"].Hint, "hunter2")
+		assert.Equal(t, secrets.Source{Strategy: host.SourceValue, Hint: "blue"}, params["color"], "other parameters are left alone")
+
+		creds := map[string]secrets.Source{}
+		for _, c := range job.Credentials {
+			creds[c.Name] = c.Source
+		}
+		assert.Equal(t, secrets.SourceSecret, creds["token"].Strategy, "a literal credential should be saved as a reference")
+		assert.NotContains(t, creds["token"].Hint, "abc123")
+		assert.Equal(t, secrets.Source{Strategy: host.SourceEnv, Hint: "KUBECONFIG"}, creds["kubeconfig"], "references to a credential are left alone")
+
+		// The values are kept in the secret store for the run to use
+		got, err := p.Secrets.Resolve(ctx, secrets.SourceSecret, params["conn"].Hint)
+		require.NoError(t, err)
+		assert.Equal(t, "hunter2", got)
+		got, err = p.Secrets.Resolve(ctx, secrets.SourceSecret, creds["token"].Hint)
+		require.NoError(t, err)
+		assert.Equal(t, "abc123", got)
+
+		assert.Equal(t, "hunter2", w.Stages[0].Jobs["01APP"].Installation.Parameters.Parameters[0].Source.Hint, "the caller's workflow should not be changed")
+		require.Len(t, f.ran, 1)
 	})
 
 	t.Run("skips a job that is already up-to-date", func(t *testing.T) {

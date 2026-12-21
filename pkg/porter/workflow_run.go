@@ -36,6 +36,12 @@ func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 		return span.Error(fmt.Errorf("invalid workflow: %w", err))
 	}
 
+	// The workflow is saved as it runs, so keep sensitive values out of it
+	w, err := p.sanitizeWorkflow(ctx, w)
+	if err != nil {
+		return span.Error(err)
+	}
+
 	w.Status.Status = cnab.StatusPending
 	w.Status.Jobs = make(map[string]storage.JobStatus)
 	for _, stage := range w.Stages {
@@ -67,6 +73,77 @@ func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 
 	w.Status.Status = cnab.StatusSucceeded
 	return span.Error(p.saveWorkflow(ctx, &w))
+}
+
+// sanitizeWorkflow returns a copy of the workflow that is safe to save: the
+// literal values of sensitive parameters and of credentials are moved to the
+// secret store, and replaced with references to them. Wiring to the output
+// of another job is left as it is, it isn't resolved until the job runs.
+func (p *Porter) sanitizeWorkflow(ctx context.Context, w storage.Workflow) (storage.Workflow, error) {
+	stages := make([]storage.Stage, len(w.Stages))
+	for i, stage := range w.Stages {
+		jobs := make(map[string]storage.Job, len(stage.Jobs))
+		for id, job := range stage.Jobs {
+			cleaned, err := p.sanitizeWorkflowJob(ctx, w.ID, job)
+			if err != nil {
+				return w, fmt.Errorf("could not remove sensitive values from job %s: %w", id, err)
+			}
+			jobs[id] = cleaned
+		}
+		stages[i] = storage.Stage{Jobs: jobs}
+	}
+	w.Stages = stages
+	return w, nil
+}
+
+func (p *Porter) sanitizeWorkflowJob(ctx context.Context, workflowID string, job storage.Job) (storage.Job, error) {
+	// Name the secrets after the job so that they can be traced back to it
+	secretID := workflowID + "-" + job.ID
+
+	if slices.ContainsFunc(job.Installation.Parameters.Parameters, isLiteral) {
+		def, err := p.resolveJobBundle(ctx, job)
+		if err != nil {
+			return job, err
+		}
+
+		dirty := slices.Clone(job.Installation.Parameters.Parameters)
+		for i := range dirty {
+			if isLiteral(dirty[i]) {
+				// The sanitizer saves the resolved value of a sensitive parameter
+				dirty[i].ResolvedValue = dirty[i].Source.Hint
+			}
+		}
+		cleaned, err := p.Sanitizer.CleanParameters(ctx, dirty, def, secretID)
+		if err != nil {
+			return job, err
+		}
+		for i := range cleaned {
+			cleaned[i].ResolvedValue = ""
+		}
+		job.Installation.Parameters.Parameters = cleaned
+	}
+
+	if slices.ContainsFunc(job.Credentials, isLiteral) {
+		creds := slices.Clone(job.Credentials)
+		for i, c := range creds {
+			if !isLiteral(c) {
+				continue
+			}
+			key := secretID + "-" + c.Name
+			if err := p.Secrets.Create(ctx, secrets.SourceSecret, key, c.Source.Hint); err != nil {
+				return job, fmt.Errorf("could not save credential %s to the secret store: %w", c.Name, err)
+			}
+			creds[i].Source = secrets.Source{Strategy: secrets.SourceSecret, Hint: key}
+		}
+		job.Credentials = creds
+	}
+	return job, nil
+}
+
+// isLiteral determines if a parameter or credential has its value written
+// out, as opposed to being a reference to where the value is.
+func isLiteral(m secrets.SourceMap) bool {
+	return m.Source.Strategy == host.SourceValue
 }
 
 // checkWorkflowOutputs confirms before anything runs that every job has
