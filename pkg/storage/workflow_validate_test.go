@@ -23,6 +23,36 @@ func testWorkflow(root string, stages ...map[string][]string) Workflow {
 }
 
 func TestWorkflow_Validate(t *testing.T) {
+	t.Run("job id must match its key", func(t *testing.T) {
+		w := testWorkflow("a", map[string][]string{"a": nil})
+		j := w.Stages[0].Jobs["a"]
+		j.ID = "b"
+		w.Stages[0].Jobs["a"] = j
+
+		err := w.Validate()
+
+		require.ErrorContains(t, err, "job a has a mismatched id b")
+	})
+
+	t.Run("job id must not be empty", func(t *testing.T) {
+		w := testWorkflow("a", map[string][]string{"a": nil})
+		w.Stages[0].Jobs[""] = Job{Action: "install"}
+
+		err := w.Validate()
+
+		require.ErrorContains(t, err, "job id must not be empty")
+	})
+
+	t.Run("job id must be unique across stages", func(t *testing.T) {
+		w := testWorkflow("a",
+			map[string][]string{"a": nil},
+			map[string][]string{"a": nil})
+
+		err := w.Validate()
+
+		require.ErrorContains(t, err, "job a is defined in more than one stage")
+	})
+
 	t.Run("root must be a job in the workflow", func(t *testing.T) {
 		w := testWorkflow("missing", map[string][]string{"a": nil})
 

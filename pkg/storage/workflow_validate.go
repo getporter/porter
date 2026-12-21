@@ -22,6 +22,10 @@ func IsSupportedJobAction(action string) bool {
 // can be run from start to finish, so that a bad plan is rejected before
 // any job runs.
 func (w Workflow) Validate() error {
+	if err := w.validateJobIDs(); err != nil {
+		return err
+	}
+
 	stageOf := w.stageIndexByJobID()
 	if _, ok := stageOf[w.Root]; !ok {
 		return fmt.Errorf("root job %s is not defined in the workflow", w.Root)
@@ -52,6 +56,29 @@ func (w Workflow) Validate() error {
 					return err
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// validateJobIDs checks that every job is keyed by its own non-empty ID, and
+// that no ID is used in more than one stage. The status of a job is tracked
+// by its ID, so two jobs sharing one would overwrite each other's status.
+func (w Workflow) validateJobIDs() error {
+	seen := make(map[string]struct{})
+	for _, stage := range w.Stages {
+		for _, key := range stage.SortedJobIDs() {
+			job := stage.Jobs[key]
+			if key == "" || job.ID == "" {
+				return fmt.Errorf("job id must not be empty")
+			}
+			if job.ID != key {
+				return fmt.Errorf("job %s has a mismatched id %s", key, job.ID)
+			}
+			if _, dup := seen[key]; dup {
+				return fmt.Errorf("job %s is defined in more than one stage", key)
+			}
+			seen[key] = struct{}{}
 		}
 	}
 	return nil
