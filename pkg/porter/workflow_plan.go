@@ -39,18 +39,13 @@ func planOf(w storage.Workflow) storage.Workflow {
 	return w
 }
 
-// formatJobReference describes the bundle a job runs, as repository:version
-// (or repository@digest when there is no version).
+// formatJobReference describes the bundle a job runs, using the same
+// reference that RunWorkflow executes so that the plan can't disagree with
+// the run. For example, a digest takes priority over a version or tag.
 func formatJobReference(job storage.Job) string {
-	b := job.Installation.Bundle
-	switch {
-	case b.Version != "":
-		return b.Repository + ":" + b.Version
-	case b.Tag != "":
-		return b.Repository + ":" + b.Tag
-	case b.Digest != "":
-		return b.Repository + "@" + b.Digest
-	default:
-		return b.Repository
+	ref, ok, err := job.Installation.Bundle.GetBundleReference()
+	if err != nil || !ok {
+		return job.Installation.Bundle.Repository
 	}
+	return ref.String()
 }

@@ -47,9 +47,23 @@ func TestPorter_PrintWorkflowPlan(t *testing.T) {
 		}
 		require.Len(t, rows, 3, "expected a header and one row per job: %s", out)
 		assert.Equal(t, []string{"STAGE", "ALIAS", "ACTION", "REFERENCE"}, rows[0])
-		assert.Equal(t, []string{"0", "db", "install", "example.com/mysql:5.7.0"}, rows[1])
-		assert.Equal(t, []string{"1", "install", "example.com/wordpress:1.0.0"}, rows[2], "root job has no alias")
+		assert.Equal(t, []string{"0", "db", "install", "example.com/mysql:v5.7.0"}, rows[1])
+		assert.Equal(t, []string{"1", "install", "example.com/wordpress:v1.0.0"}, rows[2], "root job has no alias")
 		assert.NotContains(t, out, "01MYSQL")
+	})
+
+	t.Run("shows the digest when the job runs by digest", func(t *testing.T) {
+		p := NewTestPorter(t)
+		w := testPlan()
+		job := w.Stages[0].Jobs["01MYSQL"]
+		job.Installation.Bundle.Digest = "sha256:" + strings.Repeat("a", 64)
+		w.Stages[0].Jobs["01MYSQL"] = job
+
+		require.NoError(t, p.PrintWorkflowPlan(w, printer.FormatPlaintext))
+
+		out := p.TestConfig.TestContext.GetOutput()
+		assert.Contains(t, out, "example.com/mysql@sha256:"+strings.Repeat("a", 64), "the digest is what runs, so it is what the plan shows")
+		assert.NotContains(t, out, "5.7.0", "the version is shown only when there is no digest")
 	})
 
 	t.Run("json includes job ids and dependencies", func(t *testing.T) {
