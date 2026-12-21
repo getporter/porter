@@ -8,7 +8,6 @@ import (
 	"get.porter.sh/porter/pkg/storage/plugins"
 	"get.porter.sh/porter/pkg/storage/plugins/mongodb"
 	"get.porter.sh/porter/pkg/storage/plugins/mongodb_docker"
-	"get.porter.sh/porter/pkg/storage/plugins/protov4"
 	"get.porter.sh/porter/tests"
 	"github.com/hashicorp/go-multierror"
 )
@@ -20,6 +19,9 @@ var (
 // TestStoragePlugin is a test helper that implements a storage plugin backed by a
 // mongodb instance that saves data to a temporary directory.
 type TestStoragePlugin struct {
+	// LazyBackend connects to the test database when it is first used, and calls it.
+	plugins.LazyBackend
+
 	store    *mongodb.Store
 	backend  plugins.StorageBackend
 	tc       *portercontext.TestContext
@@ -27,7 +29,14 @@ type TestStoragePlugin struct {
 }
 
 func NewTestStoragePlugin(tc *portercontext.TestContext) *TestStoragePlugin {
-	return &TestStoragePlugin{tc: tc}
+	s := &TestStoragePlugin{tc: tc}
+	s.LazyBackend = plugins.NewLazyBackend(func(ctx context.Context) (plugins.StorageBackend, error) {
+		if err := s.Connect(ctx); err != nil {
+			return nil, err
+		}
+		return s.backend, nil
+	})
+	return s
 }
 
 // Connect creates a new database for the current test
@@ -95,125 +104,6 @@ func (s *TestStoragePlugin) Close() error {
 		return bigErr.ErrorOrNil()
 	}
 	return nil
-}
-
-func (s *TestStoragePlugin) Info(ctx context.Context, req *protov4.InfoRequest) (*protov4.InfoResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.Info(ctx, req)
-}
-
-func (s *TestStoragePlugin) Migrate(ctx context.Context, req *protov4.MigrateRequest) (*protov4.MigrateResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.Migrate(ctx, req)
-}
-
-func (s *TestStoragePlugin) Put(ctx context.Context, req *protov4.PutRequest) (*protov4.PutResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.Put(ctx, req)
-}
-
-func (s *TestStoragePlugin) Get(ctx context.Context, req *protov4.GetRequest) (*protov4.GetResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.Get(ctx, req)
-}
-
-func (s *TestStoragePlugin) List(ctx context.Context, req *protov4.ListRequest) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.List(ctx, req)
-}
-
-func (s *TestStoragePlugin) Remove(ctx context.Context, req *protov4.RemoveRequest) (*protov4.RemoveResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.Remove(ctx, req)
-}
-
-func (s *TestStoragePlugin) RemoveInstallation(ctx context.Context, req *protov4.RemoveInstallationRequest) (*protov4.RemoveInstallationResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.RemoveInstallation(ctx, req)
-}
-
-func (s *TestStoragePlugin) ListRuns(ctx context.Context, req *protov4.ListRunsRequest) (*protov4.ListRunsResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.ListRuns(ctx, req)
-}
-
-func (s *TestStoragePlugin) GetLastRun(ctx context.Context, req *protov4.InstallationRef) (*protov4.GetResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.GetLastRun(ctx, req)
-}
-
-func (s *TestStoragePlugin) GetActiveRuns(ctx context.Context, req *protov4.InstallationRef) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.GetActiveRuns(ctx, req)
-}
-
-func (s *TestStoragePlugin) ListResults(ctx context.Context, req *protov4.ListResultsRequest) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.ListResults(ctx, req)
-}
-
-func (s *TestStoragePlugin) InsertOutputs(ctx context.Context, req *protov4.InsertOutputsRequest) (*protov4.InsertOutputsResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.InsertOutputs(ctx, req)
-}
-
-func (s *TestStoragePlugin) ListOutputs(ctx context.Context, req *protov4.ListOutputsRequest) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.ListOutputs(ctx, req)
-}
-
-func (s *TestStoragePlugin) GetOutput(ctx context.Context, req *protov4.GetOutputRequest) (*protov4.GetResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.GetOutput(ctx, req)
-}
-
-func (s *TestStoragePlugin) GetLastOutputs(ctx context.Context, req *protov4.InstallationRef) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.GetLastOutputs(ctx, req)
-}
-
-func (s *TestStoragePlugin) FindInstallationsReferencing(ctx context.Context, req *protov4.FindReferencingRequest) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.FindInstallationsReferencing(ctx, req)
-}
-
-func (s *TestStoragePlugin) FindDependencyCandidates(ctx context.Context, req *protov4.FindDependencyCandidatesRequest) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.FindDependencyCandidates(ctx, req)
 }
 
 // Store connects, when necessary, and returns the underlying mongodb store, for

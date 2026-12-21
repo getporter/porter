@@ -158,10 +158,10 @@ func (c *PluginConnection) Start(ctx context.Context, pluginCfg io.Reader) error
 			c.pluginType.Interface: c.pluginType.Plugin,
 		},
 		VersionedPlugins: versionedPlugins,
-		Cmd:          c.pluginCmd,
-		Logger:       logger,
-		Stderr:       &errbuf,
-		StartTimeout: getPluginStartTimeout(),
+		Cmd:              c.pluginCmd,
+		Logger:           logger,
+		Stderr:           &errbuf,
+		StartTimeout:     getPluginStartTimeout(),
 		// Configure gRPC to propagate the span context so the plugin's traces
 		// show up under the current span
 		GRPCDialOptions: []grpc.DialOption{

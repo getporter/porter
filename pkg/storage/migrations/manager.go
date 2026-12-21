@@ -26,6 +26,10 @@ var _ plugins.StorageBackend = &Manager{}
 type Manager struct {
 	*config.Config
 
+	// LazyBackend implements plugins.StorageBackend. It connects the manager,
+	// which verifies the schema of the data, before calling the underlying backend.
+	plugins.LazyBackend
+
 	// The underlying storage managed by this instance. It
 	// shouldn't be used for typed read/access the data, for that storage.InstallationStorageProvider
 	// or storage.CredentialSetProvider which works with the Manager.
@@ -55,6 +59,12 @@ func NewManager(c *config.Config, backend plugins.StorageBackend) *Manager {
 		store:  storage.NewBackendClient(backend),
 		// We can't set sanitizer here yet, it is set in Initialize
 	}
+	mgr.LazyBackend = plugins.NewLazyBackend(func(ctx context.Context) (plugins.StorageBackend, error) {
+		if err := mgr.Connect(ctx); err != nil {
+			return nil, err
+		}
+		return mgr.store.Backend(), nil
+	})
 
 	return mgr
 }
@@ -134,128 +144,6 @@ func (m *Manager) Close() error {
 	m.store.Close()
 	m.initialized = false
 	return nil
-}
-
-// The methods below implement plugins.StorageBackend. They connect the manager,
-// which verifies the schema of the data, before calling the underlying backend.
-
-func (m *Manager) Info(ctx context.Context, req *protov4.InfoRequest) (*protov4.InfoResponse, error) {
-	if err := m.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return m.store.Backend().Info(ctx, req)
-}
-
-func (m *Manager) Migrate(ctx context.Context, req *protov4.MigrateRequest) (*protov4.MigrateResponse, error) {
-	if err := m.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return m.store.Backend().Migrate(ctx, req)
-}
-
-func (m *Manager) Put(ctx context.Context, req *protov4.PutRequest) (*protov4.PutResponse, error) {
-	if err := m.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return m.store.Backend().Put(ctx, req)
-}
-
-func (m *Manager) Get(ctx context.Context, req *protov4.GetRequest) (*protov4.GetResponse, error) {
-	if err := m.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return m.store.Backend().Get(ctx, req)
-}
-
-func (m *Manager) List(ctx context.Context, req *protov4.ListRequest) (*protov4.ListResponse, error) {
-	if err := m.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return m.store.Backend().List(ctx, req)
-}
-
-func (m *Manager) Remove(ctx context.Context, req *protov4.RemoveRequest) (*protov4.RemoveResponse, error) {
-	if err := m.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return m.store.Backend().Remove(ctx, req)
-}
-
-func (m *Manager) RemoveInstallation(ctx context.Context, req *protov4.RemoveInstallationRequest) (*protov4.RemoveInstallationResponse, error) {
-	if err := m.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return m.store.Backend().RemoveInstallation(ctx, req)
-}
-
-func (m *Manager) ListRuns(ctx context.Context, req *protov4.ListRunsRequest) (*protov4.ListRunsResponse, error) {
-	if err := m.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return m.store.Backend().ListRuns(ctx, req)
-}
-
-func (m *Manager) GetLastRun(ctx context.Context, req *protov4.InstallationRef) (*protov4.GetResponse, error) {
-	if err := m.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return m.store.Backend().GetLastRun(ctx, req)
-}
-
-func (m *Manager) GetActiveRuns(ctx context.Context, req *protov4.InstallationRef) (*protov4.ListResponse, error) {
-	if err := m.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return m.store.Backend().GetActiveRuns(ctx, req)
-}
-
-func (m *Manager) ListResults(ctx context.Context, req *protov4.ListResultsRequest) (*protov4.ListResponse, error) {
-	if err := m.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return m.store.Backend().ListResults(ctx, req)
-}
-
-func (m *Manager) InsertOutputs(ctx context.Context, req *protov4.InsertOutputsRequest) (*protov4.InsertOutputsResponse, error) {
-	if err := m.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return m.store.Backend().InsertOutputs(ctx, req)
-}
-
-func (m *Manager) ListOutputs(ctx context.Context, req *protov4.ListOutputsRequest) (*protov4.ListResponse, error) {
-	if err := m.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return m.store.Backend().ListOutputs(ctx, req)
-}
-
-func (m *Manager) GetOutput(ctx context.Context, req *protov4.GetOutputRequest) (*protov4.GetResponse, error) {
-	if err := m.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return m.store.Backend().GetOutput(ctx, req)
-}
-
-func (m *Manager) GetLastOutputs(ctx context.Context, req *protov4.InstallationRef) (*protov4.ListResponse, error) {
-	if err := m.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return m.store.Backend().GetLastOutputs(ctx, req)
-}
-
-func (m *Manager) FindInstallationsReferencing(ctx context.Context, req *protov4.FindReferencingRequest) (*protov4.ListResponse, error) {
-	if err := m.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return m.store.Backend().FindInstallationsReferencing(ctx, req)
-}
-
-func (m *Manager) FindDependencyCandidates(ctx context.Context, req *protov4.FindDependencyCandidatesRequest) (*protov4.ListResponse, error) {
-	if err := m.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return m.store.Backend().FindDependencyCandidates(ctx, req)
 }
 
 // loadSchema parses the schema file at the root of PORTER_HOME. This file (when present) contains

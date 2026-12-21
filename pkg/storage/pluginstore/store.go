@@ -8,7 +8,6 @@ import (
 	"get.porter.sh/porter/pkg/config"
 	"get.porter.sh/porter/pkg/plugins/pluggable"
 	"get.porter.sh/porter/pkg/storage/plugins"
-	"get.porter.sh/porter/pkg/storage/plugins/protov4"
 	"get.porter.sh/porter/pkg/storage/plugins/v3"
 	"get.porter.sh/porter/pkg/tracing"
 	"github.com/hashicorp/go-plugin"
@@ -24,14 +23,25 @@ var _ plugins.StorageBackend = &Store{}
 // Connects just-in-time, but you must call Close to release resources.
 type Store struct {
 	*config.Config
+
+	// LazyBackend connects to the plugin when it is first used, and calls it.
+	plugins.LazyBackend
+
 	backend plugins.StorageBackend
 	conn    *pluggable.PluginConnection
 }
 
 func NewStore(c *config.Config) *Store {
-	return &Store{
+	s := &Store{
 		Config: c,
 	}
+	s.LazyBackend = plugins.NewLazyBackend(func(ctx context.Context) (plugins.StorageBackend, error) {
+		if err := s.Connect(ctx); err != nil {
+			return nil, err
+		}
+		return s.backend, nil
+	})
+	return s
 }
 
 // NewStoragePluginConfig for porter home storage.
@@ -115,123 +125,4 @@ func (s *Store) Close() error {
 	}
 	s.backend = nil
 	return nil
-}
-
-func (s *Store) Info(ctx context.Context, req *protov4.InfoRequest) (*protov4.InfoResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.Info(ctx, req)
-}
-
-func (s *Store) Migrate(ctx context.Context, req *protov4.MigrateRequest) (*protov4.MigrateResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.Migrate(ctx, req)
-}
-
-func (s *Store) Put(ctx context.Context, req *protov4.PutRequest) (*protov4.PutResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.Put(ctx, req)
-}
-
-func (s *Store) Get(ctx context.Context, req *protov4.GetRequest) (*protov4.GetResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.Get(ctx, req)
-}
-
-func (s *Store) List(ctx context.Context, req *protov4.ListRequest) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.List(ctx, req)
-}
-
-func (s *Store) Remove(ctx context.Context, req *protov4.RemoveRequest) (*protov4.RemoveResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.Remove(ctx, req)
-}
-
-func (s *Store) RemoveInstallation(ctx context.Context, req *protov4.RemoveInstallationRequest) (*protov4.RemoveInstallationResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.RemoveInstallation(ctx, req)
-}
-
-func (s *Store) ListRuns(ctx context.Context, req *protov4.ListRunsRequest) (*protov4.ListRunsResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.ListRuns(ctx, req)
-}
-
-func (s *Store) GetLastRun(ctx context.Context, req *protov4.InstallationRef) (*protov4.GetResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.GetLastRun(ctx, req)
-}
-
-func (s *Store) GetActiveRuns(ctx context.Context, req *protov4.InstallationRef) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.GetActiveRuns(ctx, req)
-}
-
-func (s *Store) ListResults(ctx context.Context, req *protov4.ListResultsRequest) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.ListResults(ctx, req)
-}
-
-func (s *Store) InsertOutputs(ctx context.Context, req *protov4.InsertOutputsRequest) (*protov4.InsertOutputsResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.InsertOutputs(ctx, req)
-}
-
-func (s *Store) ListOutputs(ctx context.Context, req *protov4.ListOutputsRequest) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.ListOutputs(ctx, req)
-}
-
-func (s *Store) GetOutput(ctx context.Context, req *protov4.GetOutputRequest) (*protov4.GetResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.GetOutput(ctx, req)
-}
-
-func (s *Store) GetLastOutputs(ctx context.Context, req *protov4.InstallationRef) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.GetLastOutputs(ctx, req)
-}
-
-func (s *Store) FindInstallationsReferencing(ctx context.Context, req *protov4.FindReferencingRequest) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.FindInstallationsReferencing(ctx, req)
-}
-
-func (s *Store) FindDependencyCandidates(ctx context.Context, req *protov4.FindDependencyCandidatesRequest) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.backend.FindDependencyCandidates(ctx, req)
 }

@@ -12,7 +12,6 @@ import (
 	"get.porter.sh/porter/pkg/portercontext"
 	"get.porter.sh/porter/pkg/storage/plugins"
 	"get.porter.sh/porter/pkg/storage/plugins/mongodb"
-	"get.porter.sh/porter/pkg/storage/plugins/protov4"
 	"get.porter.sh/porter/pkg/tracing"
 )
 
@@ -31,7 +30,11 @@ const (
 // that have not configured proper storage, i.e. a mongo database.
 // It runs mongodb in a docker container and stores its data in a docker volume.
 type Store struct {
-	*mongodb.Store
+	Store *mongodb.Store
+
+	// LazyBackend starts the mongodb container when it is first used, and calls it.
+	plugins.LazyBackend
+
 	context *portercontext.Context
 
 	config PluginConfig
@@ -42,6 +45,12 @@ func NewStore(c *portercontext.Context, cfg PluginConfig) *Store {
 		context: c,
 		config:  cfg,
 	}
+	s.LazyBackend = plugins.NewLazyBackend(func(ctx context.Context) (plugins.StorageBackend, error) {
+		if err := s.Connect(ctx); err != nil {
+			return nil, err
+		}
+		return mongodb.NewBackend(s.Store), nil
+	})
 
 	// This is extra insurance that the db connection is closed
 	runtime.SetFinalizer(s, func(s *Store) {
@@ -80,129 +89,6 @@ func (s *Store) Close() error {
 	err := s.Store.Close()
 	s.Store = nil
 	return err
-}
-
-// The methods below implement plugins.StorageBackend. They connect to the
-// mongodb container, starting it when necessary, and then use the mongodb
-// backend.
-
-func (s *Store) Info(ctx context.Context, req *protov4.InfoRequest) (*protov4.InfoResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return mongodb.NewBackend(s.Store).Info(ctx, req)
-}
-
-func (s *Store) Migrate(ctx context.Context, req *protov4.MigrateRequest) (*protov4.MigrateResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return mongodb.NewBackend(s.Store).Migrate(ctx, req)
-}
-
-func (s *Store) Put(ctx context.Context, req *protov4.PutRequest) (*protov4.PutResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return mongodb.NewBackend(s.Store).Put(ctx, req)
-}
-
-func (s *Store) Get(ctx context.Context, req *protov4.GetRequest) (*protov4.GetResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return mongodb.NewBackend(s.Store).Get(ctx, req)
-}
-
-func (s *Store) List(ctx context.Context, req *protov4.ListRequest) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return mongodb.NewBackend(s.Store).List(ctx, req)
-}
-
-func (s *Store) Remove(ctx context.Context, req *protov4.RemoveRequest) (*protov4.RemoveResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return mongodb.NewBackend(s.Store).Remove(ctx, req)
-}
-
-func (s *Store) RemoveInstallation(ctx context.Context, req *protov4.RemoveInstallationRequest) (*protov4.RemoveInstallationResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return mongodb.NewBackend(s.Store).RemoveInstallation(ctx, req)
-}
-
-func (s *Store) ListRuns(ctx context.Context, req *protov4.ListRunsRequest) (*protov4.ListRunsResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return mongodb.NewBackend(s.Store).ListRuns(ctx, req)
-}
-
-func (s *Store) GetLastRun(ctx context.Context, req *protov4.InstallationRef) (*protov4.GetResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return mongodb.NewBackend(s.Store).GetLastRun(ctx, req)
-}
-
-func (s *Store) GetActiveRuns(ctx context.Context, req *protov4.InstallationRef) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return mongodb.NewBackend(s.Store).GetActiveRuns(ctx, req)
-}
-
-func (s *Store) ListResults(ctx context.Context, req *protov4.ListResultsRequest) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return mongodb.NewBackend(s.Store).ListResults(ctx, req)
-}
-
-func (s *Store) InsertOutputs(ctx context.Context, req *protov4.InsertOutputsRequest) (*protov4.InsertOutputsResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return mongodb.NewBackend(s.Store).InsertOutputs(ctx, req)
-}
-
-func (s *Store) ListOutputs(ctx context.Context, req *protov4.ListOutputsRequest) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return mongodb.NewBackend(s.Store).ListOutputs(ctx, req)
-}
-
-func (s *Store) GetOutput(ctx context.Context, req *protov4.GetOutputRequest) (*protov4.GetResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return mongodb.NewBackend(s.Store).GetOutput(ctx, req)
-}
-
-func (s *Store) GetLastOutputs(ctx context.Context, req *protov4.InstallationRef) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return mongodb.NewBackend(s.Store).GetLastOutputs(ctx, req)
-}
-
-func (s *Store) FindInstallationsReferencing(ctx context.Context, req *protov4.FindReferencingRequest) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return mongodb.NewBackend(s.Store).FindInstallationsReferencing(ctx, req)
-}
-
-func (s *Store) FindDependencyCandidates(ctx context.Context, req *protov4.FindDependencyCandidatesRequest) (*protov4.ListResponse, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return mongodb.NewBackend(s.Store).FindDependencyCandidates(ctx, req)
 }
 
 func EnsureMongoIsRunning(ctx context.Context, c *portercontext.Context, container string, port string, dataVol string, dbName string, timeoutSeconds int) (*mongodb.Store, error) {
