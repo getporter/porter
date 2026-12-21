@@ -32,7 +32,8 @@ linters:
       # its own use of the deprecated v3 packages and types is intended.
       - linters:
           - staticcheck
-        text: "SA1019: get.porter.sh/porter/pkg/storage/plugins/v3"
+        # The message names the package in some versions of staticcheck, and only the type in others.
+        text: "SA1019: .*(pkg/storage/plugins/v3|v3\\.StorageProtocol|v3\\.NewBackend)"
       # Porter is a user-facing CLI so error messages intentionally use capital letters
       # and terminal punctuation for readability. Disable ST1005 style enforcement.
       - linters:
