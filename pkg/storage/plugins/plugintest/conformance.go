@@ -198,6 +198,8 @@ func testList(t *testing.T, newBackend BackendFactory) {
 		inst("prod", "zeta", nil),
 		inst("dev", "beta", map[string]interface{}{"labels": map[string]string{"team": "red", "owner": "marie"}}),
 		inst("dev", "alpha", map[string]interface{}{"labels": map[string]string{"team": "red"}}),
+		inst("dev", "grouped", map[string]interface{}{"labels": map[string]string{"sh.porter.SharingGroup": "web", "team": "blue"}}),
+		inst("dev", "other-group", map[string]interface{}{"labels": map[string]string{"sh.porter.SharingGroup": "db"}}),
 		inst("dev", "a.c", nil),
 		inst("dev", "abc", nil),
 	)
@@ -210,7 +212,7 @@ func testList(t *testing.T, newBackend BackendFactory) {
 	}
 
 	t.Run("sorted by namespace and name", func(t *testing.T) {
-		assert.Equal(t, []string{"a.c", "abc", "alpha", "beta", "zeta"}, list(t, &protov4.ListRequest{Namespace: "*"}))
+		assert.Equal(t, []string{"a.c", "abc", "alpha", "beta", "grouped", "other-group", "zeta"}, list(t, &protov4.ListRequest{Namespace: "*"}))
 	})
 
 	t.Run("namespace", func(t *testing.T) {
@@ -224,6 +226,14 @@ func testList(t *testing.T, newBackend BackendFactory) {
 	t.Run("labels must all match", func(t *testing.T) {
 		assert.Equal(t, []string{"alpha", "beta"}, list(t, &protov4.ListRequest{Namespace: "dev", Labels: map[string]string{"team": "red"}}))
 		assert.Equal(t, []string{"beta"}, list(t, &protov4.ListRequest{Namespace: "dev", Labels: map[string]string{"team": "red", "owner": "marie"}}))
+	})
+
+	t.Run("a label key can contain dots", func(t *testing.T) {
+		assert.Equal(t, []string{"grouped"}, list(t, &protov4.ListRequest{Namespace: "dev", Labels: map[string]string{"sh.porter.SharingGroup": "web"}}))
+		assert.Equal(t, []string{"other-group"}, list(t, &protov4.ListRequest{Namespace: "dev", Labels: map[string]string{"sh.porter.SharingGroup": "db"}}))
+		assert.Equal(t, []string{"grouped"}, list(t, &protov4.ListRequest{Namespace: "dev", Labels: map[string]string{"sh.porter.SharingGroup": "web", "team": "blue"}}), "dotted and plain keys can be combined")
+		assert.Empty(t, list(t, &protov4.ListRequest{Namespace: "dev", Labels: map[string]string{"sh.porter.SharingGroup": "web", "team": "red"}}))
+		assert.Empty(t, list(t, &protov4.ListRequest{Namespace: "dev", Labels: map[string]string{"sh.porter": "web"}}), "a dotted key is not a path into nested labels")
 	})
 
 	t.Run("name contains is a literal substring", func(t *testing.T) {

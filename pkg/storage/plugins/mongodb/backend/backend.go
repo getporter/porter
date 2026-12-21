@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"regexp"
+	"strings"
 
 	"get.porter.sh/porter/pkg/storage/plugins"
 	"get.porter.sh/porter/pkg/storage/plugins/protov4"
@@ -196,8 +197,8 @@ func (b *Backend) List(ctx context.Context, req *protov4.ListRequest) (*protov4.
 	if req.NameContains != "" {
 		filter["name"] = bson.M{"$regex": regexp.QuoteMeta(req.NameContains)}
 	}
-	for k, v := range req.Labels {
-		filter["labels."+k] = v
+	if err := addLabelFilters(filter, req.Labels); err != nil {
+		return nil, err
 	}
 
 	sort := bson.D{{Key: "namespace", Value: 1}, {Key: "name", Value: 1}}
@@ -485,6 +486,33 @@ func (b *Backend) aggregate(ctx context.Context, kind protov4.Kind, collection s
 		resp.Documents = append(resp.Documents, doc)
 	}
 	return resp, nil
+}
+
+// addLabelFilters requires a document to have all of the labels. The key of a
+// label is a literal key, even when it contains dots, such as sh.porter.SharingGroup.
+func addLabelFilters(filter bson.M, labels map[string]string) error {
+	var literalKeys []bson.M
+	for k, v := range labels {
+		if k == "" {
+			return status.Error(codes.InvalidArgument, "a label key cannot be empty")
+		}
+
+		// A dot is how MongoDB navigates into a nested document, so "labels.a.b"
+		// looks for a label "b" in a document named "a". Look up a key with a dot
+		// in it by name instead. This needs MongoDB 5.0 or newer.
+		if strings.Contains(k, ".") {
+			literalKeys = append(literalKeys, bson.M{"$expr": bson.M{"$eq": []any{
+				bson.M{"$getField": bson.M{"field": bson.M{"$literal": k}, "input": "$labels"}},
+				v,
+			}}})
+			continue
+		}
+		filter["labels."+k] = v
+	}
+	if len(literalKeys) > 0 {
+		filter["$and"] = literalKeys
+	}
+	return nil
 }
 
 func collectionFor(kind protov4.Kind) (string, error) {

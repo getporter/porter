@@ -35,7 +35,7 @@ type docStore struct {
 func (d docStore) Find(ctx context.Context, collection string, filter bson.M, opts backend.FindOptions) ([]bson.Raw, error) {
 	results, err := d.plugin.Find(ctx, FindOptions{
 		Collection: collection,
-		Filter:     filter,
+		Filter:     toWireTypes(filter).(bson.M),
 		Sort:       opts.Sort,
 		Skip:       opts.Skip,
 		Limit:      opts.Limit,
@@ -69,7 +69,7 @@ func (d docStore) Replace(ctx context.Context, collection string, filter bson.M,
 	// v3 doesn't report if a document was replaced, so check first. A v3
 	// replace without an upsert silently did nothing when there was no match.
 	if !upsert {
-		existing, err := d.plugin.Find(ctx, FindOptions{Collection: collection, Filter: filter, Limit: 1})
+		existing, err := d.plugin.Find(ctx, FindOptions{Collection: collection, Filter: toWireTypes(filter).(bson.M), Limit: 1})
 		if err != nil {
 			return false, mapError(err)
 		}
@@ -78,12 +78,12 @@ func (d docStore) Replace(ctx context.Context, collection string, filter bson.M,
 		}
 	}
 
-	err = d.plugin.Update(ctx, UpdateOptions{Collection: collection, Filter: filter, Upsert: upsert, Document: m})
+	err = d.plugin.Update(ctx, UpdateOptions{Collection: collection, Filter: toWireTypes(filter).(bson.M), Upsert: upsert, Document: m})
 	return err == nil, mapError(err)
 }
 
 func (d docStore) Delete(ctx context.Context, collection string, filter bson.M, all bool) error {
-	return mapError(d.plugin.Remove(ctx, RemoveOptions{Collection: collection, Filter: filter, All: all}))
+	return mapError(d.plugin.Remove(ctx, RemoveOptions{Collection: collection, Filter: toWireTypes(filter).(bson.M), All: all}))
 }
 
 func (d docStore) EnsureIndexes(ctx context.Context, indexes []backend.Index) error {
@@ -132,6 +132,51 @@ func toWireTypes(v any) any {
 			doc[k] = toWireTypes(item)
 		}
 		return doc
+	case []any:
+		list := make([]any, len(t))
+		for i, item := range t {
+			list[i] = toPlainTypes(item)
+		}
+		return list
+	default:
+		return v
+	}
+}
+
+// toPlainTypes converts bson types into plain maps and lists, which the v3 gRPC
+// client doesn't convert when they are inside a list.
+func toPlainTypes(v any) any {
+	switch t := v.(type) {
+	case bson.M:
+		doc := make(map[string]any, len(t))
+		for k, item := range t {
+			doc[k] = toPlainTypes(item)
+		}
+		return doc
+	case map[string]any:
+		doc := make(map[string]any, len(t))
+		for k, item := range t {
+			doc[k] = toPlainTypes(item)
+		}
+		return doc
+	case []bson.M:
+		list := make([]any, len(t))
+		for i, item := range t {
+			list[i] = toPlainTypes(item)
+		}
+		return list
+	case []string:
+		list := make([]any, len(t))
+		for i, item := range t {
+			list[i] = item
+		}
+		return list
+	case []any:
+		list := make([]any, len(t))
+		for i, item := range t {
+			list[i] = toPlainTypes(item)
+		}
+		return list
 	default:
 		return v
 	}
