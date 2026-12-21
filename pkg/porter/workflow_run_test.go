@@ -48,6 +48,26 @@ func bundleWithStringOutput(name string, output string) cnab.ExtendedBundle {
 	}}
 }
 
+// markOutputSensitive makes an output of the bundle sensitive.
+func markOutputSensitive(b cnab.ExtendedBundle, output string) cnab.ExtendedBundle {
+	sensitive := true
+	b.Definitions["secret"] = &definition.Schema{Type: "string", WriteOnly: &sensitive}
+	out := b.Outputs[output]
+	out.Definition = "secret"
+	b.Outputs[output] = out
+	return b
+}
+
+// markParamSensitive makes a parameter of the bundle sensitive.
+func markParamSensitive(b cnab.ExtendedBundle, param string) cnab.ExtendedBundle {
+	sensitive := true
+	b.Definitions["secret"] = &definition.Schema{Type: "string", WriteOnly: &sensitive}
+	p := b.Parameters[param]
+	p.Definition = "secret"
+	b.Parameters[param] = p
+	return b
+}
+
 // bundleWithStringParam is a bundle with a single string parameter.
 func bundleWithStringParam(name string, param string) cnab.ExtendedBundle {
 	return cnab.ExtendedBundle{Bundle: bundle.Bundle{
@@ -311,6 +331,61 @@ func TestPorter_RunWorkflow(t *testing.T) {
 
 		require.ErrorContains(t, err, "job 01APP parameter conn is wired to output connstr, which job 01DB does not produce")
 		require.Empty(t, f.ran)
+	})
+
+	t.Run("rejects wiring a sensitive output to a parameter that is not sensitive", func(t *testing.T) {
+		db := workflowJob("01DB", "db")
+		app := workflowJob("01APP", "app", "01DB")
+		app.Installation.Parameters.Parameters = secrets.StrategyList{{
+			Name:   "conn",
+			Source: secrets.Source{Strategy: storage.WorkflowWiringStrategy, Hint: "workflow.jobs.01DB.outputs.connstr"},
+		}}
+		w := workflowOf([]storage.Job{db}, []storage.Job{app})
+		bundles := bundlesFor(t, w)
+		appRef, _, err := app.Installation.Bundle.GetBundleReference()
+		require.NoError(t, err)
+		bundles[appRef.String()] = bundleWithStringParam("app", "conn")
+		dbRef, _, err := db.Installation.Bundle.GetBundleReference()
+		require.NoError(t, err)
+		bundles[dbRef.String()] = markOutputSensitive(bundleWithStringOutput("db", "connstr"), "connstr")
+		p, f := newWorkflowTestPorter(t, bundles)
+
+		err = p.RunWorkflow(ctx, w)
+
+		require.ErrorContains(t, err, "job 01APP parameter conn is not sensitive, but is wired to sensitive output connstr of job 01DB")
+		require.Empty(t, f.ran, "the sensitive value must not be copied into a parameter that isn't protected")
+	})
+
+	t.Run("allows wiring a sensitive output to a sensitive parameter", func(t *testing.T) {
+		db := workflowJob("01DB", "db")
+		app := workflowJob("01APP", "app", "01DB")
+		app.Installation.Parameters.Parameters = secrets.StrategyList{{
+			Name:   "conn",
+			Source: secrets.Source{Strategy: storage.WorkflowWiringStrategy, Hint: "workflow.jobs.01DB.outputs.connstr"},
+		}}
+		w := workflowOf([]storage.Job{db}, []storage.Job{app})
+		bundles := bundlesFor(t, w)
+		appRef, _, err := app.Installation.Bundle.GetBundleReference()
+		require.NoError(t, err)
+		bundles[appRef.String()] = markParamSensitive(bundleWithStringParam("app", "conn"), "conn")
+		dbRef, _, err := db.Installation.Bundle.GetBundleReference()
+		require.NoError(t, err)
+		bundles[dbRef.String()] = markOutputSensitive(bundleWithStringOutput("db", "connstr"), "connstr")
+		p, f := newWorkflowTestPorter(t, bundles)
+		f.onRun = func(args cnabprovider.ActionArguments) error {
+			if args.Installation.Name != "db" {
+				return nil
+			}
+			require.NoError(t, p.Secrets.Create(ctx, secrets.SourceSecret, "db-connstr-key", "postgres://db:5432"))
+			return p.Installations.InsertOutput(ctx, storage.Output{
+				SchemaVersion: storage.DefaultInstallationSchemaVersion,
+				Name:          "connstr", Namespace: "dev", Installation: "db",
+				RunID: args.Run.ID, ResultID: "01RESULT", Key: "db-connstr-key",
+			})
+		}
+
+		require.NoError(t, p.RunWorkflow(ctx, w))
+		require.Len(t, f.ran, 2)
 	})
 
 	t.Run("rejects wiring to an output that could not be persisted", func(t *testing.T) {

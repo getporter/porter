@@ -105,11 +105,57 @@ func (p *Porter) checkWorkflowOutputs(ctx context.Context, w storage.Workflow) e
 					if !produced {
 						return fmt.Errorf("job %s %s %s is wired to output %s, which job %s does not produce", id, field, m.Name, ref.Name, ref.JobID)
 					}
+					if field == "parameter" {
+						if err := p.checkSensitiveWiring(ctx, w, job, m.Name, ref); err != nil {
+							return err
+						}
+					}
 				}
 			}
 		}
 	}
 	return nil
+}
+
+// checkSensitiveWiring rejects wiring a sensitive output to a parameter that
+// is not sensitive. The value of a parameter that isn't sensitive is saved on
+// the run in plaintext, which would expose a value that the bundle protects.
+func (p *Porter) checkSensitiveWiring(ctx context.Context, w storage.Workflow, job storage.Job, param string, ref storage.WiringRef) error {
+	producer, _ := w.FindJob(ref.JobID)
+	sensitive, err := p.isOutputSensitive(ctx, producer, ref.Name)
+	if err != nil {
+		return err
+	}
+	if !sensitive {
+		return nil
+	}
+
+	def, err := p.resolveJobBundle(ctx, job)
+	if err != nil {
+		return err
+	}
+	if !def.IsSensitiveParameter(param) {
+		return fmt.Errorf("job %s parameter %s is not sensitive, but is wired to sensitive output %s of job %s", job.ID, param, ref.Name, ref.JobID)
+	}
+	return nil
+}
+
+// isOutputSensitive determines if the output of a job is sensitive. A job
+// that is skipped doesn't run, so its output is the one already saved.
+func (p *Porter) isOutputSensitive(ctx context.Context, producer storage.Job, output string) (bool, error) {
+	if producer.Action == storage.JobActionSkip {
+		saved, err := p.Installations.GetLastOutput(ctx, producer.Installation.Namespace, producer.Installation.Name, output)
+		if err != nil {
+			return false, err
+		}
+		return saved.Key != "", nil
+	}
+
+	def, err := p.resolveJobBundle(ctx, producer)
+	if err != nil {
+		return false, err
+	}
+	return def.IsOutputSensitive(output)
 }
 
 // jobProducesOutput determines if a job will have the output once the
