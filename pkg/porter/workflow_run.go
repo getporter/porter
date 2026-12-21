@@ -2,13 +2,16 @@ package porter
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
 	"get.porter.sh/porter/pkg/cnab"
 	"get.porter.sh/porter/pkg/experimental"
+	"get.porter.sh/porter/pkg/runtime"
 	"get.porter.sh/porter/pkg/secrets"
 	"get.porter.sh/porter/pkg/storage"
 	"get.porter.sh/porter/pkg/tracing"
@@ -66,9 +69,10 @@ func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 	return span.Error(p.saveWorkflow(ctx, &w))
 }
 
-// checkWorkflowOutputs confirms before anything runs that every output that
-// a job is wired to will exist when the job needs it, so that the workflow
-// doesn't fail halfway through because an output can't be found.
+// checkWorkflowOutputs confirms before anything runs that every job has
+// what it needs, so that the workflow doesn't fail halfway through. Each job
+// must be provided the bundles that it requires, and every output that a job
+// is wired to must exist when the job needs it.
 //
 // A job that runs must have a bundle that declares the output. A job that is
 // skipped doesn't run, so its installation must already have the output.
@@ -76,6 +80,11 @@ func (p *Porter) checkWorkflowOutputs(ctx context.Context, w storage.Workflow) e
 	for _, stage := range w.Stages {
 		for _, id := range stage.SortedJobIDs() {
 			job := stage.Jobs[id]
+			if job.Action != storage.JobActionSkip {
+				if _, err := p.workflowDependencyFiles(ctx, w, job); err != nil {
+					return err
+				}
+			}
 			wired := map[string]secrets.StrategyList{
 				"parameter":  job.Installation.Parameters.Parameters,
 				"credential": job.Credentials,
@@ -123,18 +132,12 @@ func (p *Porter) jobProducesOutput(ctx context.Context, w storage.Workflow, ref 
 		return output.PersistError == "", nil
 	}
 
-	bundleRef, ok, err := producer.Installation.Bundle.GetBundleReference()
-	if err != nil || !ok {
-		return false, fmt.Errorf("job %s does not define a valid bundle reference: %w", ref.JobID, err)
-	}
-	opts := NewInstallOptions()
-	opts.Reference = bundleRef.String()
-	resolved, err := opts.GetBundleReference(ctx, p)
+	def, err := p.resolveJobBundle(ctx, producer)
 	if err != nil {
 		return false, err
 	}
 	// The runtime only collects an output when it applies to the job's action
-	declared, ok := resolved.Definition.Outputs[ref.Name]
+	declared, ok := def.Outputs[ref.Name]
 	return ok && declared.AppliesTo(producer.Action), nil
 }
 
@@ -147,6 +150,120 @@ const workflowSaveTimeout = 30 * time.Second
 // after a workflow is canceled or reaches its deadline.
 func detachedContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), workflowSaveTimeout)
+}
+
+// resolveJobBundle finds the definition of the bundle that a job runs.
+func (p *Porter) resolveJobBundle(ctx context.Context, job storage.Job) (cnab.ExtendedBundle, error) {
+	ref, ok, err := job.Installation.Bundle.GetBundleReference()
+	if err != nil {
+		return cnab.ExtendedBundle{}, fmt.Errorf("job %s has an invalid bundle reference: %w", job.ID, err)
+	}
+	if !ok {
+		return cnab.ExtendedBundle{}, fmt.Errorf("job %s does not define a valid bundle reference", job.ID)
+	}
+
+	opts := NewInstallOptions()
+	opts.Reference = ref.String()
+	resolved, err := opts.GetBundleReference(ctx, p)
+	if err != nil {
+		return cnab.ExtendedBundle{}, err
+	}
+	return resolved.Definition, nil
+}
+
+// workflowDependencyFiles returns the files that a job's bundle needs in its
+// invocation image for each of the bundles it requires: the definition of
+// the bundle, which the job that satisfies the requirement has already run.
+// That job is one of the jobs that this job depends on, so unlike when a
+// bundle is installed on its own, the dependencies aren't run again.
+//
+// The files are keyed by their path in the invocation image.
+func (p *Porter) workflowDependencyFiles(ctx context.Context, w storage.Workflow, job storage.Job) (map[string]string, error) {
+	def, err := p.resolveJobBundle(ctx, job)
+	if err != nil {
+		return nil, err
+	}
+
+	required, err := requiredBundles(def)
+	if err != nil {
+		return nil, fmt.Errorf("job %s: %w", job.ID, err)
+	}
+
+	var files map[string]string
+	for _, alias := range slices.Sorted(maps.Keys(required)) {
+		provider, ok := findRequirementProvider(w, job, alias, required[alias])
+		if !ok {
+			return nil, fmt.Errorf("job %s requires %s, which none of the jobs it depends on provide", job.ID, alias)
+		}
+		depDef, err := p.resolveJobBundle(ctx, provider)
+		if err != nil {
+			return nil, err
+		}
+		contents, err := json.Marshal(depDef.Bundle)
+		if err != nil {
+			return nil, fmt.Errorf("could not encode the definition of %s for job %s: %w", alias, job.ID, err)
+		}
+		if files == nil {
+			files = make(map[string]string, len(required))
+		}
+		files[runtime.GetDependencyDefinitionPath(alias)] = string(contents)
+	}
+	return files, nil
+}
+
+// requiredBundles lists the bundles that a bundle requires, by the alias
+// that the bundle uses for them, with the reference of the required bundle.
+func requiredBundles(def cnab.ExtendedBundle) (map[string]string, error) {
+	required := make(map[string]string)
+	if def.HasDependenciesV2() {
+		deps, err := def.ReadDependenciesV2()
+		if err != nil {
+			return nil, err
+		}
+		for alias, dep := range deps.Requires {
+			required[alias] = dep.Bundle
+		}
+	}
+	if def.HasDependenciesV1() {
+		deps, err := def.ReadDependenciesV1()
+		if err != nil {
+			return nil, err
+		}
+		for alias, dep := range deps.Requires {
+			required[alias] = dep.Bundle
+		}
+	}
+	return required, nil
+}
+
+// findRequirementProvider finds the job, among those that a job depends on,
+// that satisfies one of the job's requirements. The job is found by the
+// alias that it was created for, or else by the bundle that it runs.
+func findRequirementProvider(w storage.Workflow, job storage.Job, alias string, bundleRef string) (storage.Job, bool) {
+	candidates := make([]storage.Job, 0, len(job.DependsOn))
+	for _, id := range job.DependsOn {
+		if dep, ok := w.FindJob(id); ok {
+			candidates = append(candidates, dep)
+		}
+	}
+
+	for _, c := range candidates {
+		if c.Alias == alias {
+			return c, true
+		}
+	}
+
+	// A dependency shared by several bundles is recorded under only one alias
+	want, err := cnab.ParseOCIReference(bundleRef)
+	if err != nil {
+		return storage.Job{}, false
+	}
+	for _, c := range candidates {
+		if c.Installation.Bundle.Repository == want.Repository() {
+			return c, true
+		}
+	}
+	return storage.Job{}, false
 }
 
 // failWorkflow records that a job failed, and with it the workflow. Jobs
@@ -180,6 +297,17 @@ func (p *Porter) runWorkflowJob(ctx context.Context, w *storage.Workflow, job st
 	args, err := p.BuildActionArgs(ctx, inst, actionOpts)
 	if err != nil {
 		return err
+	}
+
+	files, err := p.workflowDependencyFiles(ctx, *w, job)
+	if err != nil {
+		return err
+	}
+	if len(files) > 0 {
+		if args.Files == nil {
+			args.Files = make(map[string]string, len(files))
+		}
+		maps.Copy(args.Files, files)
 	}
 
 	creds, err := p.resolveWorkflowWiring(ctx, w, job.Credentials)

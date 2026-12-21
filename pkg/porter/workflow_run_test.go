@@ -6,8 +6,10 @@ import (
 	"testing"
 
 	"get.porter.sh/porter/pkg/cnab"
+	v2 "get.porter.sh/porter/pkg/cnab/extensions/dependencies/v2"
 	cnabprovider "get.porter.sh/porter/pkg/cnab/provider"
 	"get.porter.sh/porter/pkg/experimental"
+	"get.porter.sh/porter/pkg/runtime"
 	"get.porter.sh/porter/pkg/secrets"
 	"get.porter.sh/porter/pkg/storage"
 	"github.com/cnabio/cnab-go/bundle"
@@ -192,6 +194,58 @@ func TestPorter_RunWorkflow(t *testing.T) {
 		assert.Equal(t, cnab.StatusFailed, got.Status.Status, "a canceled workflow must not be left running")
 		assert.Equal(t, cnab.StatusFailed, got.Status.Jobs["01MYSQL"].Status)
 		assert.Equal(t, "01RESULT", got.Status.Jobs["01MYSQL"].ResultID, "the result should be recorded even when the run is canceled")
+	})
+
+	t.Run("gives a job the definitions of the bundles it requires", func(t *testing.T) {
+		db := workflowJob("01DB", "db")
+		db.Alias = "database"
+		app := workflowJob("01APP", "app", "01DB")
+		w := workflowOf([]storage.Job{db}, []storage.Job{app})
+		bundles := bundlesFor(t, w)
+		appRef, _, err := app.Installation.Bundle.GetBundleReference()
+		require.NoError(t, err)
+		bundles[appRef.String()] = v2TestBundle("app", map[string]v2.Dependency{"database": {Bundle: "example.com/db"}})
+		p, f := newWorkflowTestPorter(t, bundles)
+
+		require.NoError(t, p.RunWorkflow(ctx, w))
+
+		require.Len(t, f.ran, 2)
+		assert.Empty(t, f.ran[0].Files, "a job without requirements needs no dependency files")
+		def, ok := f.ran[1].Files[runtime.GetDependencyDefinitionPath("database")]
+		require.True(t, ok, "the consumer's runtime reads its dependencies' definitions from these files: %v", f.ran[1].Files)
+		assert.Contains(t, def, `"name":"db"`)
+		assert.Len(t, f.ran, 2, "the dependency is only run once, by its own job")
+	})
+
+	t.Run("rejects a job that requires a bundle that no job provides, before running anything", func(t *testing.T) {
+		app := workflowJob("01APP", "app")
+		w := workflowOf([]storage.Job{app})
+		bundles := bundlesFor(t, w)
+		appRef, _, err := app.Installation.Bundle.GetBundleReference()
+		require.NoError(t, err)
+		bundles[appRef.String()] = v2TestBundle("app", map[string]v2.Dependency{"database": {Bundle: "example.com/db"}})
+		p, f := newWorkflowTestPorter(t, bundles)
+
+		err = p.RunWorkflow(ctx, w)
+
+		require.ErrorContains(t, err, "job 01APP requires database, which none of the jobs it depends on provide")
+		require.Empty(t, f.ran)
+	})
+
+	t.Run("checks every job's requirements before running the first job", func(t *testing.T) {
+		db := workflowJob("01DB", "db")
+		app := workflowJob("01APP", "app", "01DB")
+		w := workflowOf([]storage.Job{db}, []storage.Job{app})
+		bundles := bundlesFor(t, w)
+		appRef, _, err := app.Installation.Bundle.GetBundleReference()
+		require.NoError(t, err)
+		bundles[appRef.String()] = v2TestBundle("app", map[string]v2.Dependency{"cache": {Bundle: "example.com/cache"}})
+		p, f := newWorkflowTestPorter(t, bundles)
+
+		err = p.RunWorkflow(ctx, w)
+
+		require.ErrorContains(t, err, "job 01APP requires cache")
+		require.Empty(t, f.ran, "the db job must not run when the app job can never run")
 	})
 
 	t.Run("skips a job that is already up-to-date", func(t *testing.T) {
