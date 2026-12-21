@@ -93,6 +93,7 @@ func TestRunWorkflow(t *testing.T) {
 // publishWorkflowTestBundle publishes a bundle from build/testdata/bundles.
 func publishWorkflowTestBundle(ctx context.Context, p *porter.TestPorter, name string, bunDir string) {
 	dir := filepath.Join(bunDir, name)
+	require.NoError(p.T(), p.FileSystem.MkdirAll(dir, 0o755), "could not create the directory for %s", name)
 	p.TestConfig.TestContext.AddTestDirectory(filepath.Join(p.RepoRoot, "build/testdata/bundles", name), dir)
 	p.Chdir(dir)
 
