@@ -109,11 +109,15 @@ func (p *Porter) jobProducesOutput(ctx context.Context, w storage.Workflow, ref 
 	}
 
 	if producer.Action == storage.JobActionSkip {
-		_, err := p.Installations.GetLastOutput(ctx, producer.Installation.Namespace, producer.Installation.Name, ref.Name)
+		output, err := p.Installations.GetLastOutput(ctx, producer.Installation.Namespace, producer.Installation.Name, ref.Name)
 		if errors.Is(err, storage.ErrNotFound{}) {
 			return false, nil
 		}
-		return err == nil, err
+		if err != nil {
+			return false, err
+		}
+		// An output that couldn't be saved has no value to give to the consumer
+		return output.PersistError == "", nil
 	}
 
 	bundleRef, ok, err := producer.Installation.Bundle.GetBundleReference()
@@ -126,8 +130,9 @@ func (p *Porter) jobProducesOutput(ctx context.Context, w storage.Workflow, ref 
 	if err != nil {
 		return false, err
 	}
-	_, declared := resolved.Definition.Outputs[ref.Name]
-	return declared, nil
+	// The runtime only collects an output when it applies to the job's action
+	declared, ok := resolved.Definition.Outputs[ref.Name]
+	return ok && declared.AppliesTo(producer.Action), nil
 }
 
 // failWorkflow records that a job failed, and with it the workflow. Jobs
@@ -298,6 +303,9 @@ func (p *Porter) resolveWiredSource(ctx context.Context, w *storage.Workflow, m 
 	output, err := p.Installations.GetLastOutput(ctx, producer.Installation.Namespace, producer.Installation.Name, ref.Name)
 	if err != nil {
 		return m, fmt.Errorf("could not get output %s of job %s for %s: %w", ref.Name, ref.JobID, m.Name, err)
+	}
+	if output.PersistError != "" {
+		return m, fmt.Errorf("output %s of job %s for %s could not be persisted: %s", ref.Name, ref.JobID, m.Name, output.PersistError)
 	}
 	if output.Key != "" {
 		// Sensitive outputs stay in the secret store

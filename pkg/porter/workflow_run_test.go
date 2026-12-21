@@ -210,6 +210,85 @@ func TestPorter_RunWorkflow(t *testing.T) {
 		require.Error(t, err, "the workflow must not be saved")
 	})
 
+	t.Run("rejects wiring to an output that does not apply to the producer's action", func(t *testing.T) {
+		db := workflowJob("01DB", "db") // install
+		app := workflowJob("01APP", "app", "01DB")
+		app.Installation.Parameters.Parameters = secrets.StrategyList{{
+			Name:   "conn",
+			Source: secrets.Source{Strategy: storage.WorkflowWiringStrategy, Hint: "workflow.jobs.01DB.outputs.connstr"},
+		}}
+		w := workflowOf([]storage.Job{db}, []storage.Job{app})
+		bundles := bundlesFor(t, w)
+		dbRef, _, err := db.Installation.Bundle.GetBundleReference()
+		require.NoError(t, err)
+		dbBundle := bundleWithStringOutput("db", "connstr")
+		out := dbBundle.Outputs["connstr"]
+		out.ApplyTo = []string{cnab.ActionUpgrade}
+		dbBundle.Outputs["connstr"] = out
+		bundles[dbRef.String()] = dbBundle
+		p, f := newWorkflowTestPorter(t, bundles)
+
+		err = p.RunWorkflow(ctx, w)
+
+		require.ErrorContains(t, err, "job 01APP parameter conn is wired to output connstr, which job 01DB does not produce")
+		require.Empty(t, f.ran)
+	})
+
+	t.Run("rejects wiring to an output that could not be persisted", func(t *testing.T) {
+		db := workflowJob("01DB", "db")
+		app := workflowJob("01APP", "app", "01DB")
+		app.Installation.Parameters.Parameters = secrets.StrategyList{{
+			Name:   "conn",
+			Source: secrets.Source{Strategy: storage.WorkflowWiringStrategy, Hint: "workflow.jobs.01DB.outputs.connstr"},
+		}}
+		w := workflowOf([]storage.Job{db}, []storage.Job{app})
+		bundles := bundlesFor(t, w)
+		appRef, _, err := app.Installation.Bundle.GetBundleReference()
+		require.NoError(t, err)
+		bundles[appRef.String()] = bundleWithStringParam("app", "conn")
+		dbRef, _, err := db.Installation.Bundle.GetBundleReference()
+		require.NoError(t, err)
+		bundles[dbRef.String()] = bundleWithStringOutput("db", "connstr")
+		p, f := newWorkflowTestPorter(t, bundles)
+		f.onRun = func(args cnabprovider.ActionArguments) error {
+			if args.Installation.Name != "db" {
+				return nil
+			}
+			return p.Installations.InsertOutput(ctx, storage.Output{
+				SchemaVersion: storage.DefaultInstallationSchemaVersion,
+				Name:          "connstr", Namespace: "dev", Installation: "db",
+				RunID: args.Run.ID, ResultID: "01RESULT", PersistError: "secret store is down",
+			})
+		}
+
+		err = p.RunWorkflow(ctx, w)
+
+		require.ErrorContains(t, err, "secret store is down")
+		require.Len(t, f.ran, 1, "the consumer must not run with an empty value")
+	})
+
+	t.Run("rejects wiring to an unavailable output of a skipped job before running anything", func(t *testing.T) {
+		db := workflowJob("01DB", "db")
+		db.Action = storage.JobActionSkip
+		app := workflowJob("01APP", "app", "01DB")
+		app.Credentials = secrets.StrategyList{{
+			Name:   "token",
+			Source: secrets.Source{Strategy: storage.WorkflowWiringStrategy, Hint: "workflow.jobs.01DB.outputs.token"},
+		}}
+		w := workflowOf([]storage.Job{db}, []storage.Job{app})
+		p, f := newWorkflowTestPorter(t, bundlesFor(t, w))
+		require.NoError(t, p.Installations.InsertOutput(ctx, storage.Output{
+			SchemaVersion: storage.DefaultInstallationSchemaVersion,
+			Name:          "token", Namespace: "dev", Installation: "db",
+			RunID: "01OLDRUN", ResultID: "01OLDRESULT", PersistError: "secret store was down",
+		}))
+
+		err := p.RunWorkflow(ctx, w)
+
+		require.ErrorContains(t, err, "job 01APP credential token is wired to output token, which job 01DB does not produce")
+		require.Empty(t, f.ran)
+	})
+
 	t.Run("rejects wiring to the output of a skipped job that has none", func(t *testing.T) {
 		db := workflowJob("01DB", "db")
 		db.Action = storage.JobActionSkip
