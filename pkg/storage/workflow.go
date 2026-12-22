@@ -159,6 +159,18 @@ type JobStatus struct {
 	Message string `json:"message,omitempty"`
 }
 
+// UpdateJob applies a change to the status of a job, and bumps the
+// workflow's modified timestamp.
+func (w *Workflow) UpdateJob(id string, update func(*JobStatus)) {
+	if w.Status.Jobs == nil {
+		w.Status.Jobs = make(map[string]JobStatus)
+	}
+	status := w.Status.Jobs[id]
+	update(&status)
+	w.Status.Jobs[id] = status
+	w.Status.Modified = time.Now()
+}
+
 func (w Workflow) DefaultDocumentFilter() map[string]any {
 	return map[string]any{"namespace": w.Namespace, "_id": w.ID}
 }

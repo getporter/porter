@@ -1,0 +1,34 @@
+schemaVersion: 1.1.0
+name: workflow-consumer
+version: 0.1.0
+registry: "localhost:5000"
+
+mixins:
+  - exec
+
+parameters:
+  - name: connstr
+    description: "The address of the producer"
+    type: string
+    default: ""
+    env: CONNSTR
+
+install:
+  - exec:
+      command: ./helpers.sh
+      arguments:
+        - install
+
+uninstall:
+  - exec:
+      command: echo
+      arguments:
+        - "uninstalled workflow-consumer"
+
+outputs:
+  - name: received
+    description: "The value of connstr that the bundle ran with"
+    type: string
+    applyTo:
+      - install
+    path: /cnab/app/outputs/received
