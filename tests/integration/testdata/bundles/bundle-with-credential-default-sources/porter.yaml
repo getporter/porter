@@ -1,0 +1,39 @@
+schemaVersion: 1.0.1
+name: bundle-with-credential-default-sources
+version: 0.1.0
+registry: localhost:5000
+
+mixins:
+  - exec
+
+credentials:
+  - name: kubeconfig
+    description: A kubeconfig with cluster admin role
+    path: /home/nonroot/.kube/config
+    defaultSource:
+      path: ~/.kube/config
+  - name: token
+    env: GITHUB_TOKEN
+    defaultSource:
+      env: GITHUB_TOKEN
+
+install:
+  - exec:
+      description: "Install"
+      command: echo
+      arguments:
+        - installed
+
+upgrade:
+  - exec:
+      description: "Upgrade"
+      command: echo
+      arguments:
+        - upgraded
+
+uninstall:
+  - exec:
+      description: "Uninstall"
+      command: echo
+      arguments:
+        - uninstalled
