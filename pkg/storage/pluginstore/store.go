@@ -8,36 +8,47 @@ import (
 	"get.porter.sh/porter/pkg/config"
 	"get.porter.sh/porter/pkg/plugins/pluggable"
 	"get.porter.sh/porter/pkg/storage/plugins"
+	"get.porter.sh/porter/pkg/storage/plugins/v3"
 	"get.porter.sh/porter/pkg/tracing"
-	"go.mongodb.org/mongo-driver/bson"
-	"go.opentelemetry.io/otel/attribute"
+	"github.com/hashicorp/go-plugin"
 )
 
 var _ io.Closer = &Store{}
-var _ plugins.StorageProtocol = &Store{}
+var _ plugins.StorageBackend = &Store{}
 
 // Store is a plugin-backed source of storage. It resolves the appropriate
-// plugin based on Porter's config and implements the plugins.StorageProtocol interface
-// using the backing plugin.
+// plugin based on Porter's config and implements the plugins.StorageBackend
+// interface using the backing plugin.
 //
 // Connects just-in-time, but you must call Close to release resources.
 type Store struct {
 	*config.Config
-	plugin plugins.StorageProtocol
-	conn   *pluggable.PluginConnection
+
+	// LazyBackend connects to the plugin when it is first used, and calls it.
+	plugins.LazyBackend
+
+	backend plugins.StorageBackend
+	conn    *pluggable.PluginConnection
 }
 
 func NewStore(c *config.Config) *Store {
-	return &Store{
+	s := &Store{
 		Config: c,
 	}
+	s.LazyBackend = plugins.NewLazyBackend(func(ctx context.Context) (plugins.StorageBackend, error) {
+		if err := s.Connect(ctx); err != nil {
+			return nil, err
+		}
+		return s.backend, nil
+	})
+	return s
 }
 
 // NewStoragePluginConfig for porter home storage.
 func NewStoragePluginConfig() pluggable.PluginTypeConfig {
 	return pluggable.PluginTypeConfig{
 		Interface: plugins.PluginInterface,
-		Plugin:    &Plugin{},
+		Plugin:    &PluginV4{},
 		GetDefaultPluggable: func(c *config.Config) string {
 			return c.Data.DefaultStorage
 		},
@@ -48,14 +59,22 @@ func NewStoragePluginConfig() pluggable.PluginTypeConfig {
 			return c.Data.DefaultStoragePlugin
 		},
 		ProtocolVersion: plugins.PluginProtocolVersion,
+		// Storage plugins built for the deprecated protocol v3 still work
+		PreviousVersions: map[uint]plugin.Plugin{
+			v3PluginProtocolVersion: &v3.Plugin{},
+		},
 	}
 }
+
+// v3PluginProtocolVersion is the deprecated storage protocol that Porter still
+// supports so that existing storage plugins keep working.
+const v3PluginProtocolVersion = 3
 
 // Connect initializes the plugin for use.
 // The plugin itself is responsible for ensuring it was called.
 // Close is called automatically when the plugin is used by Porter.
 func (s *Store) Connect(ctx context.Context) error {
-	if s.plugin != nil {
+	if s.backend != nil {
 		return nil
 	}
 
@@ -71,15 +90,32 @@ func (s *Store) Connect(ctx context.Context) error {
 	}
 	s.conn = conn
 
-	store, ok := conn.GetClient().(plugins.StorageProtocol)
-	if !ok {
+	backend, err := backendFor(conn.GetClient())
+	if err != nil {
 		conn.Close(ctx)
-		return span.Error(fmt.Errorf("the interface (%T) exposed by the %s plugin was not plugins.StorageProtocol", conn.GetClient(), conn))
+		s.conn = nil
+		return span.Error(fmt.Errorf("could not use the %s plugin: %w", conn, err))
+	}
+	if conn.NegotiatedVersion() == v3PluginProtocolVersion {
+		span.Warnf("The %s plugin uses the storage plugin protocol v3, which is deprecated and will be removed in a future release. Upgrade the plugin to a version that supports the storage plugin protocol v%d.", conn, plugins.PluginProtocolVersion)
 	}
 
-	s.plugin = store
+	s.backend = backend
 
 	return nil
+}
+
+// backendFor converts the client exposed by a storage plugin into a backend,
+// translating a plugin that speaks the deprecated protocol v3.
+func backendFor(client interface{}) (plugins.StorageBackend, error) {
+	switch c := client.(type) {
+	case plugins.StorageBackend:
+		return c, nil
+	case v3.StorageProtocol:
+		return v3.NewBackend(c), nil
+	default:
+		return nil, fmt.Errorf("the interface (%T) exposed by the plugin was not plugins.StorageBackend", client)
+	}
 }
 
 func (s *Store) Close() error {
@@ -87,118 +123,6 @@ func (s *Store) Close() error {
 		s.conn.Close(context.Background())
 		s.conn = nil
 	}
+	s.backend = nil
 	return nil
-}
-
-func (s *Store) EnsureIndex(ctx context.Context, opts plugins.EnsureIndexOptions) error {
-	ctx, span := tracing.StartSpan(ctx,
-		tracing.ObjectAttribute("options", opts))
-	defer span.EndSpan()
-
-	if err := s.Connect(ctx); err != nil {
-		return err
-	}
-
-	err := s.plugin.EnsureIndex(ctx, opts)
-	return span.Error(err)
-}
-
-func (s *Store) Aggregate(ctx context.Context, opts plugins.AggregateOptions) ([]bson.Raw, error) {
-	ctx, span := tracing.StartSpan(ctx,
-		tracing.ObjectAttribute("options", opts))
-	defer span.EndSpan()
-
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-
-	results, err := s.plugin.Aggregate(ctx, opts)
-	if err != nil {
-		return nil, span.Error(err)
-	}
-
-	return results, nil
-}
-
-func (s *Store) Count(ctx context.Context, opts plugins.CountOptions) (int64, error) {
-	ctx, span := tracing.StartSpan(ctx,
-		tracing.ObjectAttribute("options", opts))
-	defer span.EndSpan()
-
-	if err := s.Connect(ctx); err != nil {
-		return 0, err
-	}
-
-	count, err := s.plugin.Count(ctx, opts)
-	if err != nil {
-		return 0, span.Error(err)
-	}
-	span.SetAttributes(attribute.Int64("result", count))
-	return count, nil
-}
-
-func (s *Store) Find(ctx context.Context, opts plugins.FindOptions) ([]bson.Raw, error) {
-	ctx, span := tracing.StartSpan(ctx,
-		tracing.ObjectAttribute("options", opts))
-	defer span.EndSpan()
-
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-
-	results, err := s.plugin.Find(ctx, opts)
-	span.SetAttributes(attribute.Int("results", len(results)))
-	return results, span.Error(err)
-}
-
-func (s *Store) Insert(ctx context.Context, opts plugins.InsertOptions) error {
-	ctx, span := tracing.StartSpan(ctx,
-		tracing.ObjectAttribute("options", opts))
-	defer span.EndSpan()
-
-	if err := s.Connect(ctx); err != nil {
-		return err
-	}
-
-	err := s.plugin.Insert(ctx, opts)
-	return span.Error(err)
-}
-
-func (s *Store) Patch(ctx context.Context, opts plugins.PatchOptions) error {
-	ctx, span := tracing.StartSpan(ctx,
-		tracing.ObjectAttribute("options", opts))
-	defer span.EndSpan()
-
-	if err := s.Connect(ctx); err != nil {
-		return err
-	}
-
-	err := s.plugin.Patch(ctx, opts)
-	return span.Error(err)
-}
-
-func (s *Store) Remove(ctx context.Context, opts plugins.RemoveOptions) error {
-	ctx, span := tracing.StartSpan(ctx,
-		tracing.ObjectAttribute("options", opts))
-	defer span.EndSpan()
-
-	if err := s.Connect(ctx); err != nil {
-		return err
-	}
-
-	err := s.plugin.Remove(ctx, opts)
-	return span.Error(err)
-}
-
-func (s *Store) Update(ctx context.Context, opts plugins.UpdateOptions) error {
-	ctx, span := tracing.StartSpan(ctx,
-		tracing.ObjectAttribute("options", opts))
-	defer span.EndSpan()
-
-	if err := s.Connect(ctx); err != nil {
-		return err
-	}
-
-	err := s.plugin.Update(ctx, opts)
-	return span.Error(err)
 }

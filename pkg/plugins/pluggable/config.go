@@ -35,4 +35,10 @@ type PluginTypeConfig struct {
 
 	// ProtocolVersion is the version of the protocol used by this plugin.
 	ProtocolVersion uint
+
+	// PreviousVersions are older protocol versions that Porter can still use,
+	// mapped to the plugin that communicates with them. The plugin chooses the
+	// newest version that it shares with Porter. Check which version it chose
+	// with PluginConnection.NegotiatedVersion.
+	PreviousVersions map[uint]plugin.Plugin
 }

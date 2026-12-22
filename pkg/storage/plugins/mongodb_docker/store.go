@@ -13,10 +13,9 @@ import (
 	"get.porter.sh/porter/pkg/storage/plugins"
 	"get.porter.sh/porter/pkg/storage/plugins/mongodb"
 	"get.porter.sh/porter/pkg/tracing"
-	"go.mongodb.org/mongo-driver/bson"
 )
 
-var _ plugins.StorageProtocol = &Store{}
+var _ plugins.StorageBackend = &Store{}
 
 const (
 	// startupTimeout is how long to wait for the mongodb container to become ready.
@@ -31,7 +30,11 @@ const (
 // that have not configured proper storage, i.e. a mongo database.
 // It runs mongodb in a docker container and stores its data in a docker volume.
 type Store struct {
-	*mongodb.Store
+	Store *mongodb.Store
+
+	// LazyBackend starts the mongodb container when it is first used, and calls it.
+	plugins.LazyBackend
+
 	context *portercontext.Context
 
 	config PluginConfig
@@ -42,6 +45,12 @@ func NewStore(c *portercontext.Context, cfg PluginConfig) *Store {
 		context: c,
 		config:  cfg,
 	}
+	s.LazyBackend = plugins.NewLazyBackend(func(ctx context.Context) (plugins.StorageBackend, error) {
+		if err := s.Connect(ctx); err != nil {
+			return nil, err
+		}
+		return mongodb.NewBackend(s.Store), nil
+	})
 
 	// This is extra insurance that the db connection is closed
 	runtime.SetFinalizer(s, func(s *Store) {
@@ -80,72 +89,6 @@ func (s *Store) Close() error {
 	err := s.Store.Close()
 	s.Store = nil
 	return err
-}
-
-// EnsureIndex makes sure that the specified index exists as specified.
-// If it does exist with a different definition, the index is recreated.
-func (s *Store) EnsureIndex(ctx context.Context, opts plugins.EnsureIndexOptions) error {
-	if err := s.Connect(ctx); err != nil {
-		return err
-	}
-
-	return s.Store.EnsureIndex(ctx, opts)
-}
-
-func (s *Store) Aggregate(ctx context.Context, opts plugins.AggregateOptions) ([]bson.Raw, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-
-	return s.Store.Aggregate(ctx, opts)
-}
-
-func (s *Store) Count(ctx context.Context, opts plugins.CountOptions) (int64, error) {
-	if err := s.Connect(ctx); err != nil {
-		return 0, err
-	}
-
-	return s.Store.Count(ctx, opts)
-}
-
-func (s *Store) Find(ctx context.Context, opts plugins.FindOptions) ([]bson.Raw, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-
-	return s.Store.Find(ctx, opts)
-}
-
-func (s *Store) Insert(ctx context.Context, opts plugins.InsertOptions) error {
-	if err := s.Connect(ctx); err != nil {
-		return err
-	}
-
-	return s.Store.Insert(ctx, opts)
-}
-
-func (s *Store) Patch(ctx context.Context, opts plugins.PatchOptions) error {
-	if err := s.Connect(ctx); err != nil {
-		return err
-	}
-
-	return s.Store.Patch(ctx, opts)
-}
-
-func (s *Store) Remove(ctx context.Context, opts plugins.RemoveOptions) error {
-	if err := s.Connect(ctx); err != nil {
-		return err
-	}
-
-	return s.Store.Remove(ctx, opts)
-}
-
-func (s *Store) Update(ctx context.Context, opts plugins.UpdateOptions) error {
-	if err := s.Connect(ctx); err != nil {
-		return err
-	}
-
-	return s.Store.Update(ctx, opts)
 }
 
 func EnsureMongoIsRunning(ctx context.Context, c *portercontext.Context, container string, port string, dataVol string, dbName string, timeoutSeconds int) (*mongodb.Store, error) {

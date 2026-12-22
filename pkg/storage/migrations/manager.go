@@ -8,6 +8,8 @@ import (
 	"get.porter.sh/porter/pkg"
 	"get.porter.sh/porter/pkg/config"
 	"get.porter.sh/porter/pkg/storage"
+	"get.porter.sh/porter/pkg/storage/plugins"
+	"get.porter.sh/porter/pkg/storage/plugins/protov4"
 	"get.porter.sh/porter/pkg/tracing"
 )
 
@@ -17,18 +19,21 @@ const (
 	CollectionConfig = "config"
 )
 
-var _ storage.Store = &storage.PluginAdapter{}
-var _ storage.Store = &Manager{}
+var _ plugins.StorageBackend = &Manager{}
 
 // Manager handles high level functions over Porter's storage systems such as
 // migrating data formats.
 type Manager struct {
 	*config.Config
 
+	// LazyBackend implements plugins.StorageBackend. It connects the manager,
+	// which verifies the schema of the data, before calling the underlying backend.
+	plugins.LazyBackend
+
 	// The underlying storage managed by this instance. It
 	// shouldn't be used for typed read/access the data, for that storage.InstallationStorageProvider
 	// or storage.CredentialSetProvider which works with the Manager.
-	store storage.Store
+	store storage.BackendClient
 
 	// initialized specifies if we have loaded the schema document.
 	initialized bool
@@ -48,12 +53,18 @@ type Manager struct {
 }
 
 // NewManager creates a storage manager for a backing datastore.
-func NewManager(c *config.Config, storage storage.Store) *Manager {
+func NewManager(c *config.Config, backend plugins.StorageBackend) *Manager {
 	mgr := &Manager{
 		Config: c,
-		store:  storage,
+		store:  storage.NewBackendClient(backend),
 		// We can't set sanitizer here yet, it is set in Initialize
 	}
+	mgr.LazyBackend = plugins.NewLazyBackend(func(ctx context.Context) (plugins.StorageBackend, error) {
+		if err := mgr.Connect(ctx); err != nil {
+			return nil, err
+		}
+		return mgr.store.Backend(), nil
+	})
 
 	return mgr
 }
@@ -84,6 +95,14 @@ func (m *Manager) Connect(ctx context.Context) error {
 			}
 		}
 
+		// Make sure that the backend has the tables, indexes, etc. that Porter relies on
+		// before reading anything from it. A new database has none of them yet.
+		// A verified connection is cached (see above), same as the schema check, so
+		// the backend isn't asked to migrate on every command.
+		if _, err := m.store.Backend().Migrate(ctx, &protov4.MigrateRequest{}); err != nil {
+			return span.Error(fmt.Errorf("could not prepare the storage backend: %w", err))
+		}
+
 		span.Debug("Checking database schema")
 
 		if err := m.loadSchema(ctx); err != nil {
@@ -108,27 +127,10 @@ Once your data has been backed up, run the following command to perform the migr
     porter storage migrate
 `, pkg.Version, storage.NewSchema(), m.schema))
 		}
+
+		// Only mark the manager as initialized once everything succeeded,
+		// so that a failure is retried on the next call.
 		m.initialized = true
-
-		err := storage.EnsureInstallationIndices(ctx, m.store)
-		if err != nil {
-			return err
-		}
-
-		err = storage.EnsureParameterIndices(ctx, m.store)
-		if err != nil {
-			return err
-		}
-
-		err = storage.EnsureCredentialIndices(ctx, m.store)
-		if err != nil {
-			return err
-		}
-
-		err = storage.EnsureWorkflowIndices(ctx, m.store)
-		if err != nil {
-			return err
-		}
 
 		if useCache {
 			m.saveInitCacheEntry(ctx, hash, m.schema)
@@ -144,81 +146,10 @@ func (m *Manager) Close() error {
 	return nil
 }
 
-func (m *Manager) Aggregate(ctx context.Context, collection string, opts storage.AggregateOptions, out interface{}) error {
-	if err := m.Connect(ctx); err != nil {
-		return err
-	}
-	return m.store.Aggregate(ctx, collection, opts, out)
-}
-
-func (m *Manager) Count(ctx context.Context, collection string, opts storage.CountOptions) (int64, error) {
-	if err := m.Connect(ctx); err != nil {
-		return 0, err
-	}
-	return m.store.Count(ctx, collection, opts)
-}
-
-func (m *Manager) EnsureIndex(ctx context.Context, opts storage.EnsureIndexOptions) error {
-	if err := m.Connect(ctx); err != nil {
-		return err
-	}
-	return m.store.EnsureIndex(ctx, opts)
-}
-
-func (m *Manager) Find(ctx context.Context, collection string, opts storage.FindOptions, out interface{}) error {
-	if err := m.Connect(ctx); err != nil {
-		return err
-	}
-	return m.store.Find(ctx, collection, opts, out)
-}
-
-func (m *Manager) FindOne(ctx context.Context, collection string, opts storage.FindOptions, out interface{}) error {
-	if err := m.Connect(ctx); err != nil {
-		return err
-	}
-	return m.store.FindOne(ctx, collection, opts, out)
-}
-
-func (m *Manager) Get(ctx context.Context, collection string, opts storage.GetOptions, out interface{}) error {
-	if err := m.Connect(ctx); err != nil {
-		return err
-	}
-	return m.store.Get(ctx, collection, opts, out)
-}
-
-func (m *Manager) Insert(ctx context.Context, collection string, opts storage.InsertOptions) error {
-	if err := m.Connect(ctx); err != nil {
-		return err
-	}
-	return m.store.Insert(ctx, collection, opts)
-}
-
-func (m *Manager) Patch(ctx context.Context, collection string, opts storage.PatchOptions) error {
-	if err := m.Connect(ctx); err != nil {
-		return err
-	}
-	return m.store.Patch(ctx, collection, opts)
-}
-
-func (m *Manager) Remove(ctx context.Context, collection string, opts storage.RemoveOptions) error {
-	if err := m.Connect(ctx); err != nil {
-		return err
-	}
-	return m.store.Remove(ctx, collection, opts)
-}
-
-func (m *Manager) Update(ctx context.Context, collection string, opts storage.UpdateOptions) error {
-	if err := m.Connect(ctx); err != nil {
-		return err
-	}
-	return m.store.Update(ctx, collection, opts)
-}
-
 // loadSchema parses the schema file at the root of PORTER_HOME. This file (when present) contains
 // a list of the current version of each of Porter's storage systems.
 func (m *Manager) loadSchema(ctx context.Context) error {
-	var schema storage.Schema
-	err := m.store.Get(ctx, CollectionConfig, storage.GetOptions{ID: "schema"}, &schema)
+	schema, err := m.store.GetSchema(ctx)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound{}) {
 			emptyHome, err := m.initEmptyPorterHome(ctx)
@@ -243,9 +174,9 @@ func (m *Manager) loadSchema(ctx context.Context) error {
 	return nil
 }
 
-// Migrate executes a migration on any/all of Porter's storage sub-systems.
-// You must call Initialize before calling Migrate.
-func (m *Manager) Migrate(ctx context.Context, opts storage.MigrateOptions) error {
+// MigrateData executes a migration on any/all of Porter's storage sub-systems.
+// You must call Initialize before calling MigrateData.
+func (m *Manager) MigrateData(ctx context.Context, opts storage.MigrateOptions) error {
 	if m.sanitizer == nil {
 		return fmt.Errorf("cannot call storage.Manager.Migrate before calling Initialize and passing a storage.Sanitizer")
 	}
@@ -290,26 +221,26 @@ func (m *Manager) initEmptyPorterHome(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
-	itemCheck := func(itemType string) (bool, error) {
-		itemCount, err := m.store.Count(ctx, itemType, storage.CountOptions{})
+	itemCheck := func(kind protov4.Kind) (bool, error) {
+		found, err := m.store.HasDocuments(ctx, kind)
 		if err != nil {
-			return false, fmt.Errorf("error checking for existing %s when checking if PORTER_HOME is new: %w", itemType, err)
+			return false, fmt.Errorf("error checking for existing %s when checking if PORTER_HOME is new: %w", kind, err)
 		}
 
-		return itemCount > 0, nil
+		return found, nil
 	}
 
-	hasInstallations, err := itemCheck(storage.CollectionInstallations)
+	hasInstallations, err := itemCheck(protov4.Kind_KIND_INSTALLATION)
 	if hasInstallations || err != nil {
 		return false, err
 	}
 
-	hasCredentials, err := itemCheck(storage.CollectionCredentials)
+	hasCredentials, err := itemCheck(protov4.Kind_KIND_CREDENTIAL_SET)
 	if hasCredentials || err != nil {
 		return false, err
 	}
 
-	hasParameters, err := itemCheck(storage.CollectionParameters)
+	hasParameters, err := itemCheck(protov4.Kind_KIND_PARAMETER_SET)
 	if hasParameters || err != nil {
 		return false, err
 	}
@@ -331,10 +262,10 @@ func (m *Manager) WriteSchema(ctx context.Context) error {
 }
 
 // WriteSchema updates the database to indicate that it conforms with the current database schema.
-func WriteSchema(ctx context.Context, store storage.Store) (storage.Schema, error) {
+func WriteSchema(ctx context.Context, store storage.BackendClient) (storage.Schema, error) {
 	schema := storage.NewSchema()
 
-	err := store.Update(ctx, CollectionConfig, storage.UpdateOptions{Document: schema, Upsert: true})
+	err := store.PutSchema(ctx, schema)
 	if err != nil {
 		return storage.Schema{}, fmt.Errorf("Unable to save storage schema file to the database: %w", err)
 	}

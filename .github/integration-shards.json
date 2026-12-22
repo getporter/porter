@@ -63,7 +63,8 @@
       "plugin_log_level_test",
       "publish_test",
       "runner_integration_test",
-      "schema_test"
+      "schema_test",
+      "storage_v3_plugin_test"
     ]
   },
   {
