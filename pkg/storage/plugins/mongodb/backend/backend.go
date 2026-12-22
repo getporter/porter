@@ -499,11 +499,13 @@ func addLabelFilters(filter bson.M, labels map[string]string) error {
 
 		// A dot is how MongoDB navigates into a nested document, so "labels.a.b"
 		// looks for a label "b" in a document named "a". Look up a key with a dot
-		// in it by name instead. This needs MongoDB 5.0 or newer.
+		// in it by name instead. This needs MongoDB 5.0 or newer. Inside an
+		// expression a value that starts with a $ is a reference to a field, so the
+		// value is a literal too.
 		if strings.Contains(k, ".") {
 			literalKeys = append(literalKeys, bson.M{"$expr": bson.M{"$eq": []any{
 				bson.M{"$getField": bson.M{"field": bson.M{"$literal": k}, "input": "$labels"}},
-				v,
+				bson.M{"$literal": v},
 			}}})
 			continue
 		}
