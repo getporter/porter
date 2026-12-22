@@ -1,16 +1,15 @@
-package pluginstore
+package v3
 
 import (
 	"context"
 
 	"get.porter.sh/porter/pkg/portercontext"
-	"get.porter.sh/porter/pkg/storage/plugins"
-	"get.porter.sh/porter/pkg/storage/plugins/proto"
+	"get.porter.sh/porter/pkg/storage/plugins/v3/proto"
 	"go.mongodb.org/mongo-driver/bson"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
-var _ plugins.StorageProtocol = &GClient{}
+var _ StorageProtocol = &GClient{}
 
 // GClient is a gRPC implementation of the storage client.
 type GClient struct {
@@ -21,7 +20,7 @@ func NewClient(client proto.StorageProtocolClient) *GClient {
 	return &GClient{client}
 }
 
-func (m *GClient) EnsureIndex(ctx context.Context, opts plugins.EnsureIndexOptions) error {
+func (m *GClient) EnsureIndex(ctx context.Context, opts EnsureIndexOptions) error {
 	req := &proto.EnsureIndexRequest{
 		Indices: make([]*proto.Index, len(opts.Indices)),
 	}
@@ -38,7 +37,7 @@ func (m *GClient) EnsureIndex(ctx context.Context, opts plugins.EnsureIndexOptio
 	return err
 }
 
-func (m *GClient) Aggregate(ctx context.Context, opts plugins.AggregateOptions) ([]bson.Raw, error) {
+func (m *GClient) Aggregate(ctx context.Context, opts AggregateOptions) ([]bson.Raw, error) {
 	req := &proto.AggregateRequest{
 		Collection: opts.Collection,
 		Pipeline:   NewPipeline(opts.Pipeline),
@@ -52,7 +51,7 @@ func (m *GClient) Aggregate(ctx context.Context, opts plugins.AggregateOptions) 
 	return results, nil
 }
 
-func (m *GClient) Count(ctx context.Context, opts plugins.CountOptions) (int64, error) {
+func (m *GClient) Count(ctx context.Context, opts CountOptions) (int64, error) {
 	resp, err := m.client.Count(ctx, &proto.CountRequest{
 		Collection: opts.Collection,
 		Filter:     FromMap(opts.Filter),
@@ -63,7 +62,7 @@ func (m *GClient) Count(ctx context.Context, opts plugins.CountOptions) (int64, 
 	return resp.Count, nil
 }
 
-func (m *GClient) Find(ctx context.Context, opts plugins.FindOptions) ([]bson.Raw, error) {
+func (m *GClient) Find(ctx context.Context, opts FindOptions) ([]bson.Raw, error) {
 	req := &proto.FindRequest{
 		Collection: opts.Collection,
 		Sort:       FromOrderedMap(opts.Sort),
@@ -81,7 +80,7 @@ func (m *GClient) Find(ctx context.Context, opts plugins.FindOptions) ([]bson.Ra
 	return results, nil
 }
 
-func (m *GClient) Insert(ctx context.Context, opts plugins.InsertOptions) error {
+func (m *GClient) Insert(ctx context.Context, opts InsertOptions) error {
 	req := &proto.InsertRequest{
 		Collection: opts.Collection,
 		Documents:  FromMapList(opts.Documents),
@@ -90,7 +89,7 @@ func (m *GClient) Insert(ctx context.Context, opts plugins.InsertOptions) error 
 	return err
 }
 
-func (m *GClient) Patch(ctx context.Context, opts plugins.PatchOptions) error {
+func (m *GClient) Patch(ctx context.Context, opts PatchOptions) error {
 	req := &proto.PatchRequest{
 		Collection:     opts.Collection,
 		QueryDocument:  FromMap(opts.QueryDocument),
@@ -100,7 +99,7 @@ func (m *GClient) Patch(ctx context.Context, opts plugins.PatchOptions) error {
 	return err
 }
 
-func (m *GClient) Remove(ctx context.Context, opts plugins.RemoveOptions) error {
+func (m *GClient) Remove(ctx context.Context, opts RemoveOptions) error {
 	req := &proto.RemoveRequest{
 		Collection: opts.Collection,
 		Filter:     FromMap(opts.Filter),
@@ -110,7 +109,7 @@ func (m *GClient) Remove(ctx context.Context, opts plugins.RemoveOptions) error 
 	return err
 }
 
-func (m *GClient) Update(ctx context.Context, opts plugins.UpdateOptions) error {
+func (m *GClient) Update(ctx context.Context, opts UpdateOptions) error {
 	req := &proto.UpdateRequest{
 		Collection: opts.Collection,
 		Filter:     FromMap(opts.Filter),
@@ -123,22 +122,22 @@ func (m *GClient) Update(ctx context.Context, opts plugins.UpdateOptions) error 
 
 // GServer is a gRPC wrapper around a StorageProtocol plugin
 type GServer struct {
-	impl plugins.StorageProtocol
+	impl StorageProtocol
 	proto.UnsafeStorageProtocolServer
 	c *portercontext.Context
 }
 
-func NewServer(c *portercontext.Context, impl plugins.StorageProtocol) *GServer {
+func NewServer(c *portercontext.Context, impl StorageProtocol) *GServer {
 	return &GServer{c: c, impl: impl}
 }
 
 func (m *GServer) EnsureIndex(ctx context.Context, request *proto.EnsureIndexRequest) (*proto.EnsureIndexResponse, error) {
-	opts := plugins.EnsureIndexOptions{
-		Indices: make([]plugins.Index, len(request.Indices)),
+	opts := EnsureIndexOptions{
+		Indices: make([]Index, len(request.Indices)),
 	}
 
 	for i, index := range request.Indices {
-		opts.Indices[i] = plugins.Index{
+		opts.Indices[i] = Index{
 			Collection: index.Collection,
 			Keys:       AsOrderedMap(index.Keys),
 			Unique:     index.Unique,
@@ -150,7 +149,7 @@ func (m *GServer) EnsureIndex(ctx context.Context, request *proto.EnsureIndexReq
 }
 
 func (m *GServer) Aggregate(ctx context.Context, request *proto.AggregateRequest) (*proto.AggregateResponse, error) {
-	opts := plugins.AggregateOptions{
+	opts := AggregateOptions{
 		Collection: request.Collection,
 		Pipeline:   AsOrderedMapList(request.Pipeline),
 	}
@@ -164,7 +163,7 @@ func (m *GServer) Aggregate(ctx context.Context, request *proto.AggregateRequest
 }
 
 func (m *GServer) Count(ctx context.Context, req *proto.CountRequest) (*proto.CountResponse, error) {
-	opts := plugins.CountOptions{
+	opts := CountOptions{
 		Collection: req.Collection,
 		Filter:     AsMap(req.Filter),
 	}
@@ -173,7 +172,7 @@ func (m *GServer) Count(ctx context.Context, req *proto.CountRequest) (*proto.Co
 }
 
 func (m *GServer) Find(ctx context.Context, request *proto.FindRequest) (*proto.FindResponse, error) {
-	opts := plugins.FindOptions{
+	opts := FindOptions{
 		Collection: request.Collection,
 		Sort:       AsOrderedMap(request.Sort),
 		Skip:       request.Skip,
@@ -192,7 +191,7 @@ func (m *GServer) Find(ctx context.Context, request *proto.FindRequest) (*proto.
 }
 
 func (m *GServer) Insert(ctx context.Context, request *proto.InsertRequest) (*proto.InsertResponse, error) {
-	opts := plugins.InsertOptions{
+	opts := InsertOptions{
 		Collection: request.Collection,
 		Documents:  AsMapList(request.Documents),
 	}
@@ -202,7 +201,7 @@ func (m *GServer) Insert(ctx context.Context, request *proto.InsertRequest) (*pr
 }
 
 func (m *GServer) Patch(ctx context.Context, request *proto.PatchRequest) (*proto.PatchResponse, error) {
-	opts := plugins.PatchOptions{
+	opts := PatchOptions{
 		Collection:     request.Collection,
 		QueryDocument:  AsMap(request.QueryDocument),
 		Transformation: AsOrderedMap(request.Transformation),
@@ -213,7 +212,7 @@ func (m *GServer) Patch(ctx context.Context, request *proto.PatchRequest) (*prot
 }
 
 func (m *GServer) Remove(ctx context.Context, request *proto.RemoveRequest) (*proto.RemoveResponse, error) {
-	opts := plugins.RemoveOptions{
+	opts := RemoveOptions{
 		Collection: request.Collection,
 		Filter:     AsMap(request.Filter),
 		All:        request.All,
@@ -224,7 +223,7 @@ func (m *GServer) Remove(ctx context.Context, request *proto.RemoveRequest) (*pr
 }
 
 func (m *GServer) Update(ctx context.Context, request *proto.UpdateRequest) (*proto.UpdateResponse, error) {
-	opts := plugins.UpdateOptions{
+	opts := UpdateOptions{
 		Collection: request.Collection,
 		Filter:     AsMap(request.Filter),
 		Upsert:     request.Upsert,

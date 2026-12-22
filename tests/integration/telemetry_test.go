@@ -140,12 +140,12 @@ func TestTelemetry_IncludesPluginLogs(t *testing.T) {
 	porterTraceName := filepath.Join(tracesDir, traces[1].Name())
 	porterTrace, err := os.ReadFile(porterTraceName)
 	require.NoError(t, err, "error reading porter's trace file %s", porterTraceName)
-	tests.RequireOutputContains(t, string(porterTrace), `{"Key":"service.name","Value":{"Type":"STRING","Value":"porter"}}`, "no spans for porter were exported")
+	tests.RequireOutputContains(t, string(porterTrace), `"service.name":"porter"`, "no spans for porter were exported")
 
 	// Validate we have trace data for porter
 	pluginTraceName := filepath.Join(tracesDir, traces[0].Name())
 	require.Contains(t, pluginTraceName, "storage.porter.mongodb", "expected the plugin trace to be for the mongodb plugin")
 	pluginTrace, err := os.ReadFile(pluginTraceName)
 	require.NoError(t, err, "error reading the plugin's trace file %s", pluginTraceName)
-	tests.RequireOutputContains(t, string(pluginTrace), `{"Key":"service.name","Value":{"Type":"STRING","Value":"storage.porter.mongodb"}}`, "no spans for the plugins were exported")
+	tests.RequireOutputContains(t, string(pluginTrace), `"service.name":"storage.porter.mongodb"`, "no spans for the plugins were exported")
 }

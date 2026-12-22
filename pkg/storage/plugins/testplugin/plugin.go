@@ -10,23 +10,33 @@ import (
 	"get.porter.sh/porter/pkg/storage/plugins/mongodb_docker"
 	"get.porter.sh/porter/tests"
 	"github.com/hashicorp/go-multierror"
-	"go.mongodb.org/mongo-driver/bson"
 )
 
 var (
-	_ plugins.StorageProtocol = &TestStoragePlugin{}
+	_ plugins.StorageBackend = &TestStoragePlugin{}
 )
 
 // TestStoragePlugin is a test helper that implements a storage plugin backed by a
 // mongodb instance that saves data to a temporary directory.
 type TestStoragePlugin struct {
+	// LazyBackend connects to the test database when it is first used, and calls it.
+	plugins.LazyBackend
+
 	store    *mongodb.Store
+	backend  plugins.StorageBackend
 	tc       *portercontext.TestContext
 	database string
 }
 
 func NewTestStoragePlugin(tc *portercontext.TestContext) *TestStoragePlugin {
-	return &TestStoragePlugin{tc: tc}
+	s := &TestStoragePlugin{tc: tc}
+	s.LazyBackend = plugins.NewLazyBackend(func(ctx context.Context) (plugins.StorageBackend, error) {
+		if err := s.Connect(ctx); err != nil {
+			return nil, err
+		}
+		return s.backend, nil
+	})
+	return s
 }
 
 // Connect creates a new database for the current test
@@ -36,6 +46,11 @@ func (s *TestStoragePlugin) Connect(ctx context.Context) error {
 	if s.store != nil {
 		return nil
 	}
+	defer func() {
+		if s.store != nil {
+			s.backend = mongodb.NewBackend(s.store)
+		}
+	}()
 
 	s.database = tests.GenerateDatabaseName(s.tc.T.Name())
 
@@ -85,63 +100,26 @@ func (s *TestStoragePlugin) Close() error {
 		bigErr = multierror.Append(bigErr, s.store.RemoveDatabase(context.Background()))
 		bigErr = multierror.Append(bigErr, s.store.Close())
 		s.store = nil
+		s.backend = nil
 		return bigErr.ErrorOrNil()
 	}
 	return nil
 }
 
-func (s *TestStoragePlugin) EnsureIndex(ctx context.Context, opts plugins.EnsureIndexOptions) error {
-	if err := s.Connect(ctx); err != nil {
-		return err
-	}
-	return s.store.EnsureIndex(ctx, opts)
-}
-
-func (s *TestStoragePlugin) Aggregate(ctx context.Context, opts plugins.AggregateOptions) ([]bson.Raw, error) {
+// Store connects, when necessary, and returns the underlying mongodb store, for
+// tests that need to talk to the database in a different way than the backend.
+func (s *TestStoragePlugin) Store(ctx context.Context) (*mongodb.Store, error) {
 	if err := s.Connect(ctx); err != nil {
 		return nil, err
 	}
-	return s.store.Aggregate(ctx, opts)
+	return s.store, nil
 }
 
-func (s *TestStoragePlugin) Count(ctx context.Context, opts plugins.CountOptions) (int64, error) {
+// URL connects, when necessary, and returns the connection string of the test
+// database, for tests that run a plugin that connects to the database itself.
+func (s *TestStoragePlugin) URL(ctx context.Context) (string, error) {
 	if err := s.Connect(ctx); err != nil {
-		return 0, err
+		return "", err
 	}
-	return s.store.Count(ctx, opts)
-}
-
-func (s *TestStoragePlugin) Find(ctx context.Context, opts plugins.FindOptions) ([]bson.Raw, error) {
-	if err := s.Connect(ctx); err != nil {
-		return nil, err
-	}
-	return s.store.Find(ctx, opts)
-}
-
-func (s *TestStoragePlugin) Insert(ctx context.Context, opts plugins.InsertOptions) error {
-	if err := s.Connect(ctx); err != nil {
-		return err
-	}
-	return s.store.Insert(ctx, opts)
-}
-
-func (s *TestStoragePlugin) Patch(ctx context.Context, opts plugins.PatchOptions) error {
-	if err := s.Connect(ctx); err != nil {
-		return err
-	}
-	return s.store.Patch(ctx, opts)
-}
-
-func (s *TestStoragePlugin) Remove(ctx context.Context, opts plugins.RemoveOptions) error {
-	if err := s.Connect(ctx); err != nil {
-		return err
-	}
-	return s.store.Remove(ctx, opts)
-}
-
-func (s *TestStoragePlugin) Update(ctx context.Context, opts plugins.UpdateOptions) error {
-	if err := s.Connect(ctx); err != nil {
-		return err
-	}
-	return s.store.Update(ctx, opts)
+	return fmt.Sprintf("mongodb://localhost:27017/%s?connect=direct", s.database), nil
 }

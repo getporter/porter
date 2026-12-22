@@ -2,7 +2,7 @@ syntax = "proto3";
 package plugins;
 import "google/protobuf/struct.proto";
 
-option go_package = "get.porter.sh/porter/pkg/storage/plugins/proto";
+option go_package = "get.porter.sh/porter/pkg/storage/plugins/v3/proto";
 
 message EnsureIndexRequest {
   repeated Index Indices = 1;
