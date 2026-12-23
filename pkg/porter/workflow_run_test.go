@@ -3,6 +3,7 @@ package porter
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"get.porter.sh/porter/pkg/cnab"
@@ -66,6 +67,15 @@ func markParamSensitive(b cnab.ExtendedBundle, param string) cnab.ExtendedBundle
 	p := b.Parameters[param]
 	p.Definition = "secret"
 	b.Parameters[param] = p
+	return b
+}
+
+// declareCredentials adds optional credentials to the bundle.
+func declareCredentials(b cnab.ExtendedBundle, names ...string) cnab.ExtendedBundle {
+	b.Credentials = make(map[string]bundle.Credential, len(names))
+	for _, name := range names {
+		b.Credentials[name] = bundle.Credential{Location: bundle.Location{EnvironmentVariable: strings.ToUpper(name)}}
+	}
 	return b
 }
 
@@ -270,6 +280,7 @@ func TestPorter_RunWorkflow(t *testing.T) {
 	})
 
 	t.Run("does not save sensitive literals in the workflow", func(t *testing.T) {
+		t.Setenv("KUBECONFIG", "/home/dev/.kube/config")
 		app := workflowJob("01APP", "app")
 		app.Installation.Parameters.Parameters = secrets.StrategyList{
 			{Name: "conn", Source: secrets.Source{Strategy: host.SourceValue, Hint: "hunter2"}},
@@ -285,7 +296,7 @@ func TestPorter_RunWorkflow(t *testing.T) {
 		require.NoError(t, err)
 		appBundle := markParamSensitive(bundleWithStringParam("app", "conn"), "conn")
 		appBundle.Parameters["color"] = bundle.Parameter{Definition: "string", Destination: &bundle.Location{EnvironmentVariable: "COLOR"}}
-		bundles[appRef.String()] = appBundle
+		bundles[appRef.String()] = declareCredentials(appBundle, "token", "kubeconfig")
 		p, f := newWorkflowTestPorter(t, bundles)
 
 		require.NoError(t, p.RunWorkflow(ctx, w))
@@ -328,6 +339,7 @@ func TestPorter_RunWorkflow(t *testing.T) {
 			[]storage.Job{skipped},
 			[]storage.Job{workflowJob("01A", "app", "01B")})
 		p, f := newWorkflowTestPorter(t, bundlesFor(t, w))
+		addInstallation(t, p, "db", true)
 
 		require.NoError(t, p.RunWorkflow(ctx, w))
 
@@ -349,6 +361,9 @@ func TestPorter_RunWorkflow(t *testing.T) {
 		}}
 		w := workflowOf([]storage.Job{db}, []storage.Job{app})
 		bundles := bundlesFor(t, w)
+		appRef, _, err := app.Installation.Bundle.GetBundleReference()
+		require.NoError(t, err)
+		bundles[appRef.String()] = bundleWithStringParam("app", "conn")
 		dbRef, _, err := db.Installation.Bundle.GetBundleReference()
 		require.NoError(t, err)
 		bundles[dbRef.String()] = bundleWithStringOutput("db", "connstr")
@@ -371,6 +386,9 @@ func TestPorter_RunWorkflow(t *testing.T) {
 		}}
 		w := workflowOf([]storage.Job{db}, []storage.Job{app})
 		bundles := bundlesFor(t, w)
+		appRef, _, err := app.Installation.Bundle.GetBundleReference()
+		require.NoError(t, err)
+		bundles[appRef.String()] = bundleWithStringParam("app", "conn")
 		dbRef, _, err := db.Installation.Bundle.GetBundleReference()
 		require.NoError(t, err)
 		dbBundle := bundleWithStringOutput("db", "connstr")
@@ -483,7 +501,9 @@ func TestPorter_RunWorkflow(t *testing.T) {
 			Source: secrets.Source{Strategy: storage.WorkflowWiringStrategy, Hint: "workflow.jobs.01DB.outputs.token"},
 		}}
 		w := workflowOf([]storage.Job{db}, []storage.Job{app})
-		p, f := newWorkflowTestPorter(t, bundlesFor(t, w))
+		bundles := bundlesFor(t, w)
+		setJobBundle(t, bundles, app, declareCredentials(v1TestBundle("app", nil), "token"))
+		p, f := newWorkflowTestPorter(t, bundles)
 		require.NoError(t, p.Installations.InsertOutput(ctx, storage.Output{
 			SchemaVersion: storage.DefaultInstallationSchemaVersion,
 			Name:          "token", Namespace: "dev", Installation: "db",
@@ -505,7 +525,9 @@ func TestPorter_RunWorkflow(t *testing.T) {
 			Source: secrets.Source{Strategy: storage.WorkflowWiringStrategy, Hint: "workflow.jobs.01DB.outputs.token"},
 		}}
 		w := workflowOf([]storage.Job{db}, []storage.Job{app})
-		p, f := newWorkflowTestPorter(t, bundlesFor(t, w))
+		bundles := bundlesFor(t, w)
+		setJobBundle(t, bundles, app, declareCredentials(v1TestBundle("app", nil), "token"))
+		p, f := newWorkflowTestPorter(t, bundles)
 
 		err := p.RunWorkflow(ctx, w)
 
@@ -562,6 +584,7 @@ func TestPorter_RunWorkflow(t *testing.T) {
 		dbRef, _, err := db.Installation.Bundle.GetBundleReference()
 		require.NoError(t, err)
 		bundles[dbRef.String()] = bundleWithStringOutput("db", "token")
+		setJobBundle(t, bundles, app, declareCredentials(v1TestBundle("app", nil), "token"))
 		p, f := newWorkflowTestPorter(t, bundles)
 		f.onRun = func(args cnabprovider.ActionArguments) error {
 			if args.Installation.Name != "db" {

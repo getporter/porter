@@ -32,7 +32,7 @@ func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 		return span.Error(fmt.Errorf("invalid workflow: %w", err))
 	}
 
-	if err := p.checkWorkflowOutputs(ctx, w); err != nil {
+	if err := p.vetWorkflow(ctx, w); err != nil {
 		return span.Error(fmt.Errorf("invalid workflow: %w", err))
 	}
 
@@ -60,19 +60,37 @@ func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 		return span.Error(err)
 	}
 
-	for _, stage := range w.Stages {
-		for _, id := range stage.SortedJobIDs() {
-			if err := p.runWorkflowJob(ctx, &w, stage.Jobs[id]); err != nil {
-				// Record the failure even when the run was canceled
-				saveCtx, cancel := detachedContext(ctx)
-				defer cancel()
-				return span.Error(p.failWorkflow(saveCtx, &w, id, err))
-			}
+	jobs := jobsInRunOrder(w)
+	for i, job := range jobs {
+		var err error
+		// What was checked before the first job may have changed since
+		if i > 0 && job.Action != storage.JobActionSkip {
+			err = p.recheckWorkflowJobs(ctx, w, jobs[i:])
+		}
+		if err == nil {
+			err = p.runWorkflowJob(ctx, &w, job)
+		}
+		if err != nil {
+			// Record the failure even when the run was canceled
+			saveCtx, cancel := detachedContext(ctx)
+			defer cancel()
+			return span.Error(p.failWorkflow(saveCtx, &w, job.ID, err))
 		}
 	}
 
 	w.Status.Status = cnab.StatusSucceeded
 	return span.Error(p.saveWorkflow(ctx, &w))
+}
+
+// jobsInRunOrder lists the jobs of a workflow in the order that they run.
+func jobsInRunOrder(w storage.Workflow) []storage.Job {
+	var jobs []storage.Job
+	for _, stage := range w.Stages {
+		for _, id := range stage.SortedJobIDs() {
+			jobs = append(jobs, stage.Jobs[id])
+		}
+	}
+	return jobs
 }
 
 // sanitizeWorkflow returns a copy of the workflow that is safe to save: the
@@ -146,124 +164,6 @@ func isLiteral(m secrets.SourceMap) bool {
 	return m.Source.Strategy == host.SourceValue
 }
 
-// checkWorkflowOutputs confirms before anything runs that every job has
-// what it needs, so that the workflow doesn't fail halfway through. Each job
-// must be provided the bundles that it requires, and every output that a job
-// is wired to must exist when the job needs it.
-//
-// A job that runs must have a bundle that declares the output. A job that is
-// skipped doesn't run, so its installation must already have the output.
-func (p *Porter) checkWorkflowOutputs(ctx context.Context, w storage.Workflow) error {
-	for _, stage := range w.Stages {
-		for _, id := range stage.SortedJobIDs() {
-			job := stage.Jobs[id]
-			if job.Action != storage.JobActionSkip {
-				if _, err := p.workflowDependencyFiles(ctx, w, job); err != nil {
-					return err
-				}
-			}
-			wired := map[string]secrets.StrategyList{
-				"parameter":  job.Installation.Parameters.Parameters,
-				"credential": job.Credentials,
-			}
-			for _, field := range []string{"parameter", "credential"} {
-				for _, m := range wired[field] {
-					ref, isWired, err := storage.ParseWiringRef(m.Source)
-					if err != nil {
-						return fmt.Errorf("job %s %s %s has an %w", id, field, m.Name, err)
-					}
-					if !isWired || ref.Kind != storage.WiringOutput {
-						continue
-					}
-					produced, err := p.jobProducesOutput(ctx, w, ref)
-					if err != nil {
-						return err
-					}
-					if !produced {
-						return fmt.Errorf("job %s %s %s is wired to output %s, which job %s does not produce", id, field, m.Name, ref.Name, ref.JobID)
-					}
-					if field == "parameter" {
-						if err := p.checkSensitiveWiring(ctx, w, job, m.Name, ref); err != nil {
-							return err
-						}
-					}
-				}
-			}
-		}
-	}
-	return nil
-}
-
-// checkSensitiveWiring rejects wiring a sensitive output to a parameter that
-// is not sensitive. The value of a parameter that isn't sensitive is saved on
-// the run in plaintext, which would expose a value that the bundle protects.
-func (p *Porter) checkSensitiveWiring(ctx context.Context, w storage.Workflow, job storage.Job, param string, ref storage.WiringRef) error {
-	producer, _ := w.FindJob(ref.JobID)
-	sensitive, err := p.isOutputSensitive(ctx, producer, ref.Name)
-	if err != nil {
-		return err
-	}
-	if !sensitive {
-		return nil
-	}
-
-	def, err := p.resolveJobBundle(ctx, job)
-	if err != nil {
-		return err
-	}
-	if !def.IsSensitiveParameter(param) {
-		return fmt.Errorf("job %s parameter %s is not sensitive, but is wired to sensitive output %s of job %s", job.ID, param, ref.Name, ref.JobID)
-	}
-	return nil
-}
-
-// isOutputSensitive determines if the output of a job is sensitive. A job
-// that is skipped doesn't run, so its output is the one already saved.
-func (p *Porter) isOutputSensitive(ctx context.Context, producer storage.Job, output string) (bool, error) {
-	if producer.Action == storage.JobActionSkip {
-		saved, err := p.Installations.GetLastOutput(ctx, producer.Installation.Namespace, producer.Installation.Name, output)
-		if err != nil {
-			return false, err
-		}
-		return saved.Key != "", nil
-	}
-
-	def, err := p.resolveJobBundle(ctx, producer)
-	if err != nil {
-		return false, err
-	}
-	return def.IsOutputSensitive(output)
-}
-
-// jobProducesOutput determines if a job will have the output once the
-// workflow has run it.
-func (p *Porter) jobProducesOutput(ctx context.Context, w storage.Workflow, ref storage.WiringRef) (bool, error) {
-	producer, ok := w.FindJob(ref.JobID)
-	if !ok {
-		return false, fmt.Errorf("unknown job %s", ref.JobID)
-	}
-
-	if producer.Action == storage.JobActionSkip {
-		output, err := p.Installations.GetLastOutput(ctx, producer.Installation.Namespace, producer.Installation.Name, ref.Name)
-		if errors.Is(err, storage.ErrNotFound{}) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		// An output that couldn't be saved has no value to give to the consumer
-		return output.PersistError == "", nil
-	}
-
-	def, err := p.resolveJobBundle(ctx, producer)
-	if err != nil {
-		return false, err
-	}
-	// The runtime only collects an output when it applies to the job's action
-	declared, ok := def.Outputs[ref.Name]
-	return ok && declared.AppliesTo(producer.Action), nil
-}
-
 // workflowSaveTimeout bounds how long saving status can take after the
 // context that ran a workflow has ended.
 const workflowSaveTimeout = 30 * time.Second
@@ -289,7 +189,7 @@ func (p *Porter) resolveJobBundle(ctx context.Context, job storage.Job) (cnab.Ex
 	opts.Reference = ref.String()
 	resolved, err := opts.GetBundleReference(ctx, p)
 	if err != nil {
-		return cnab.ExtendedBundle{}, err
+		return cnab.ExtendedBundle{}, fmt.Errorf("job %s: could not resolve bundle %s: %w", job.ID, ref, err)
 	}
 	return resolved.Definition, nil
 }
@@ -301,12 +201,7 @@ func (p *Porter) resolveJobBundle(ctx context.Context, job storage.Job) (cnab.Ex
 // bundle is installed on its own, the dependencies aren't run again.
 //
 // The files are keyed by their path in the invocation image.
-func (p *Porter) workflowDependencyFiles(ctx context.Context, w storage.Workflow, job storage.Job) (map[string]string, error) {
-	def, err := p.resolveJobBundle(ctx, job)
-	if err != nil {
-		return nil, err
-	}
-
+func (p *Porter) workflowDependencyFiles(ctx context.Context, w storage.Workflow, job storage.Job, def cnab.ExtendedBundle) (map[string]string, error) {
 	required, err := requiredBundles(def)
 	if err != nil {
 		return nil, fmt.Errorf("job %s: %w", job.ID, err)
@@ -422,7 +317,7 @@ func (p *Porter) runWorkflowJob(ctx context.Context, w *storage.Workflow, job st
 		return err
 	}
 
-	files, err := p.workflowDependencyFiles(ctx, *w, job)
+	files, err := p.workflowDependencyFiles(ctx, *w, job, args.BundleReference.Definition)
 	if err != nil {
 		return err
 	}
