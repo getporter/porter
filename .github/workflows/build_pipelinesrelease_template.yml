@@ -103,7 +103,7 @@ jobs:
     needs:
       - Validate-xbuild
     runs-on: ubuntu-latest
-    if: success() && ${{inputs.skipTests == false}}
+    if: ${{ success() && inputs.skipTests == false }}
     steps:
       - name: checkout
         uses: actions/checkout@v7
@@ -163,7 +163,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    if: success() && ${{ inputs.shouldPublish == true }}
+    if: ${{ success() && inputs.shouldPublish == true }}
     steps:
       - name: checkout
         uses: actions/checkout@v7
@@ -206,7 +206,7 @@ jobs:
     permissions:
       contents: write
       packages: write
-    if: success() && ${{inputs.shouldPublish == true}}
+    if: ${{ success() && inputs.shouldPublish == true }}
     steps:
       - name: checkout
         uses: actions/checkout@v7
