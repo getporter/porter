@@ -32,6 +32,8 @@ func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 		return span.Error(fmt.Errorf("invalid workflow: %w", err))
 	}
 
+	// No job has run yet, whatever an earlier run of this workflow recorded
+	w.Status.Jobs = nil
 	if err := p.vetWorkflow(ctx, w); err != nil {
 		return span.Error(fmt.Errorf("invalid workflow: %w", err))
 	}

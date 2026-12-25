@@ -15,50 +15,60 @@ import (
 )
 
 // vetWorkflow confirms before anything runs that every job has what it needs,
-// so that the workflow doesn't fail halfway through. Each job must pass
-// vetJob, and every
-// output that a job is wired to must exist when the job needs it. Every
-// problem that is found is returned.
-//
-// A job that runs must have a bundle that declares the output. A job that is
-// skipped doesn't run, so its installation must already have the output.
+// so that the workflow doesn't fail halfway through. Each job that runs must
+// pass vetJob. Every problem that is found is returned.
 func (p *Porter) vetWorkflow(ctx context.Context, w storage.Workflow) error {
 	problems := []error{p.checkDockerHostAccess(w), p.checkJobActions(ctx, w)}
 	for _, job := range jobsInRunOrder(w) {
-		id := job.ID
-		// Without the job's bundle, only what doesn't need it can be checked
-		resolved := true
-		if job.Action != storage.JobActionSkip {
-			var err error
-			resolved, err = p.vetJob(ctx, w, job)
-			problems = append(problems, err)
+		if job.Action == storage.JobActionSkip {
+			problems = append(problems, p.checkWiredOutputs(ctx, w, job, true))
+			continue
 		}
-		wired := map[string]secrets.StrategyList{
-			"parameter":  job.Installation.Parameters.Parameters,
-			"credential": job.Credentials,
+		def, resolved, err := p.vetJob(ctx, w, job)
+		problems = append(problems, err)
+		if resolved {
+			// Only before anything runs: a job removes the parameters that its
+			// bundle dropped from the installation, and after that they look
+			// like new ones
+			problems = append(problems, p.checkUndeclaredParameters(ctx, job, def))
 		}
-		for _, field := range []string{"parameter", "credential"} {
-			for _, m := range wired[field] {
-				ref, isWired, err := storage.ParseWiringRef(m.Source)
-				if err != nil {
-					problems = append(problems, fmt.Errorf("job %s %s %s has an %w", id, field, m.Name, err))
-					continue
-				}
-				if !isWired || ref.Kind != storage.WiringOutput {
-					continue
-				}
-				produced, err := p.jobProducesOutput(ctx, w, ref)
-				if err != nil {
-					problems = append(problems, err)
-					continue
-				}
-				if !produced {
-					problems = append(problems, fmt.Errorf("job %s %s %s is wired to output %s, which job %s does not produce", id, field, m.Name, ref.Name, ref.JobID))
-					continue
-				}
-				if field == "parameter" && resolved {
-					problems = append(problems, p.checkSensitiveWiring(ctx, w, job, m.Name, ref))
-				}
+	}
+	return errors.Join(problems...)
+}
+
+// checkWiredOutputs checks that every output that a job is wired to will exist
+// when the job needs it. A job that has yet to run must have a bundle that
+// declares the output. A job that is skipped, or has already run, produces
+// nothing more, so its installation must have saved it. resolved is false when
+// the consuming job's bundle couldn't be resolved, so what depends on it isn't
+// checked.
+func (p *Porter) checkWiredOutputs(ctx context.Context, w storage.Workflow, job storage.Job, resolved bool) error {
+	var problems []error
+	wired := map[string]secrets.StrategyList{
+		"parameter":  job.Installation.Parameters.Parameters,
+		"credential": job.Credentials,
+	}
+	for _, field := range []string{"parameter", "credential"} {
+		for _, m := range wired[field] {
+			ref, isWired, err := storage.ParseWiringRef(m.Source)
+			if err != nil {
+				problems = append(problems, fmt.Errorf("job %s %s %s has an %w", job.ID, field, m.Name, err))
+				continue
+			}
+			if !isWired || ref.Kind != storage.WiringOutput {
+				continue
+			}
+			produced, err := p.jobProducesOutput(ctx, w, ref)
+			if err != nil {
+				problems = append(problems, fmt.Errorf("job %s %s %s: %w", job.ID, field, m.Name, err))
+				continue
+			}
+			if !produced {
+				problems = append(problems, fmt.Errorf("job %s %s %s is wired to output %s, which job %s does not produce", job.ID, field, m.Name, ref.Name, ref.JobID))
+				continue
+			}
+			if field == "parameter" && resolved {
+				problems = append(problems, p.checkSensitiveWiring(ctx, w, job, m.Name, ref))
 			}
 		}
 	}
@@ -106,24 +116,21 @@ func (p *Porter) isOutputSensitive(ctx context.Context, producer storage.Job, ou
 	return def.IsOutputSensitive(output)
 }
 
-// jobProducesOutput determines if a job will have the output once the
-// workflow has run it.
+// jobProducesOutput determines if a job will have the output when a later job
+// needs it. The error explains why a saved output can't be read.
 func (p *Porter) jobProducesOutput(ctx context.Context, w storage.Workflow, ref storage.WiringRef) (bool, error) {
 	producer, ok := w.FindJob(ref.JobID)
 	if !ok {
 		return false, fmt.Errorf("unknown job %s", ref.JobID)
 	}
 
-	if producer.Action == storage.JobActionSkip {
-		output, err := p.Installations.GetLastOutput(ctx, producer.Installation.Namespace, producer.Installation.Name, ref.Name)
+	// Nothing more comes from a job that is skipped or has already run
+	if !isPending(w, producer) {
+		err := p.checkSavedOutput(ctx, producer.Installation.Namespace, producer.Installation.Name, ref.Name)
 		if errors.Is(err, storage.ErrNotFound{}) {
 			return false, nil
 		}
-		if err != nil {
-			return false, err
-		}
-		// An output that couldn't be saved has no value to give to the consumer
-		return output.PersistError == "", nil
+		return err == nil, err
 	}
 
 	def, err := p.resolveJobBundle(ctx, producer)
@@ -135,6 +142,26 @@ func (p *Porter) jobProducesOutput(ctx context.Context, w storage.Workflow, ref 
 	return ok && declared.AppliesTo(producer.Action), nil
 }
 
+// isPending determines if a job has yet to run its bundle.
+func isPending(w storage.Workflow, job storage.Job) bool {
+	return job.Action != storage.JobActionSkip && w.Status.Jobs[job.ID].Status != cnab.StatusSucceeded
+}
+
+// checkSavedOutput checks that an installation has a saved output whose value
+// can be read. The error is storage.ErrNotFound when there is no such output.
+func (p *Porter) checkSavedOutput(ctx context.Context, namespace string, installation string, name string) error {
+	output, err := p.Installations.GetLastOutput(ctx, namespace, installation, name)
+	if err != nil {
+		return err
+	}
+	if output.PersistError != "" {
+		return fmt.Errorf("output %s of %s/%s could not be persisted: %s", name, namespace, installation, output.PersistError)
+	}
+	// The value of a sensitive output is kept in the secret store
+	_, err = p.Sanitizer.RestoreOutput(ctx, output)
+	return err
+}
+
 // recheckWorkflowJobs vets the jobs that have yet to run again, before the
 // next of them runs, so that the workflow stops as soon as one of them can no
 // longer be run.
@@ -143,7 +170,7 @@ func (p *Porter) recheckWorkflowJobs(ctx context.Context, w storage.Workflow, re
 		if job.Action == storage.JobActionSkip {
 			continue
 		}
-		if _, err := p.vetJob(ctx, w, job); err != nil {
+		if _, _, err := p.vetJob(ctx, w, job); err != nil {
 			return fmt.Errorf("could not continue the workflow: %w", err)
 		}
 	}
@@ -152,17 +179,17 @@ func (p *Porter) recheckWorkflowJobs(ctx context.Context, w storage.Workflow, re
 
 // vetJob checks that a job that runs has a bundle that can be run, that the job
 // gives it what it needs, and that the job is provided the bundles that it
-// requires, including those of jobs that are skipped. Every problem that is
-// found is returned. resolved is false when the job's bundle couldn't be
-// resolved, so nothing else was checked.
-func (p *Porter) vetJob(ctx context.Context, w storage.Workflow, job storage.Job) (resolved bool, err error) {
-	def, err := p.resolveJobBundle(ctx, job)
+// requires, including those of jobs that are skipped, and the outputs that it
+// is wired to. Every problem that is found is returned. resolved is false when
+// the job's bundle couldn't be resolved, so what depends on it wasn't checked.
+func (p *Porter) vetJob(ctx context.Context, w storage.Workflow, job storage.Job) (def cnab.ExtendedBundle, resolved bool, err error) {
+	def, err = p.resolveJobBundle(ctx, job)
 	if err != nil {
-		return false, err
+		return def, false, errors.Join(err, p.checkWiredOutputs(ctx, w, job, false))
 	}
 
 	_, filesErr := p.workflowDependencyFiles(ctx, w, job, def)
-	return true, errors.Join(p.vetWorkflowJob(ctx, w, job, def), filesErr)
+	return def, true, errors.Join(p.vetWorkflowJob(ctx, w, job, def), filesErr, p.checkWiredOutputs(ctx, w, job, true))
 }
 
 // checkDockerHostAccess checks that the runtime driver can give the bundles
@@ -236,7 +263,6 @@ func (p *Porter) vetWorkflowJob(ctx context.Context, w storage.Workflow, job sto
 	if _, needsDocker := extensions[cnab.DockerExtensionKey]; needsDocker && !p.Data.AllowDockerHostAccess {
 		problems = append(problems, fmt.Errorf("job %s requires access to the docker host, but allow-docker-host-access is not enabled", job.ID))
 	}
-	problems = append(problems, p.checkUndeclaredParameters(ctx, job, def))
 	for _, cred := range job.Credentials {
 		if _, ok := def.Credentials[cred.Name]; !ok {
 			problems = append(problems, fmt.Errorf("job %s passes credential %s, which its bundle does not declare", job.ID, cred.Name))
@@ -328,7 +354,8 @@ func checkTemplatedSources(w storage.Workflow, job storage.Job) error {
 // resolved, and that every parameter that the job's action requires is
 // supplied by the job, which includes wiring, or by one of those sets. A
 // default does not satisfy a required parameter. A parameter source satisfies
-// it when the source will have a value.
+// it when the source will have a value. A source with a saved value that can't
+// be read is rejected, whether or not the parameter is required.
 //
 // The resolved values are discarded, they are resolved again when the job runs.
 func (p *Porter) checkJobParameters(ctx context.Context, w storage.Workflow, job storage.Job, def cnab.ExtendedBundle) error {
@@ -379,12 +406,14 @@ func (p *Porter) checkJobParameters(ctx context.Context, w storage.Workflow, job
 	}
 	for _, name := range slices.Sorted(maps.Keys(def.Parameters)) {
 		param := def.Parameters[name]
-		if !param.Required || !param.AppliesTo(job.Action) || overrides.Contains(name) {
+		if overrides.Contains(name) {
 			continue
 		}
 		if _, ok := fromSets[name]; ok {
 			continue
 		}
+		// The run resolves the source of every parameter that isn't given a
+		// value, required or not
 		if source, ok := sources[name]; ok {
 			available, err := p.parameterSourceAvailable(ctx, w, job, def, source)
 			if err != nil {
@@ -395,14 +424,18 @@ func (p *Porter) checkJobParameters(ctx context.Context, w storage.Workflow, job
 				continue
 			}
 		}
+		if !param.Required || !param.AppliesTo(job.Action) {
+			continue
+		}
 		problems = append(problems, fmt.Errorf("job %s requires parameter %s, which is not supplied", job.ID, name))
 	}
 	return errors.Join(problems...)
 }
 
 // parameterSourceAvailable determines if one of a parameter's sources will
-// have a value when the job runs: an output that its installation already has,
-// or that an earlier job will produce.
+// have a value when the job runs: an output that its installation has saved,
+// or that an earlier job will produce. The error explains why the saved output
+// that the run would use can't be read.
 func (p *Porter) parameterSourceAvailable(ctx context.Context, w storage.Workflow, job storage.Job, def cnab.ExtendedBundle, source cnab.ParameterSource) (bool, error) {
 	namespace := job.Installation.Namespace
 	for _, s := range source.ListSourcesByPriority() {
@@ -417,25 +450,29 @@ func (p *Porter) parameterSourceAvailable(ctx context.Context, w storage.Workflo
 			continue
 		}
 
-		_, err := p.Installations.GetLastOutput(ctx, namespace, installation, output)
-		if err == nil {
+		saved := p.checkSavedOutput(ctx, namespace, installation, output)
+		if saved == nil {
 			return true, nil
 		}
-		if !errors.Is(err, storage.ErrNotFound{}) {
-			return false, err
-		}
 
+		// An earlier job may produce the output, replacing one that can't be read
 		for _, earlier := range jobsInRunOrder(w) {
 			if earlier.ID == job.ID {
 				break
 			}
-			if earlier.Action == storage.JobActionSkip || earlier.Installation.Namespace != namespace || earlier.Installation.Name != installation {
+			if !isPending(w, earlier) || earlier.Installation.Namespace != namespace || earlier.Installation.Name != installation {
 				continue
 			}
 			produced, err := p.jobProducesOutput(ctx, w, storage.WiringRef{JobID: earlier.ID, Kind: storage.WiringOutput, Name: output})
 			if err != nil || produced {
 				return produced, err
 			}
+		}
+
+		// The run takes the first output that was saved, so a later source is no
+		// fallback for one that can't be read
+		if !errors.Is(saved, storage.ErrNotFound{}) {
+			return false, saved
 		}
 	}
 	return false, nil

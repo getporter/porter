@@ -78,6 +78,14 @@ func sourceParam(b cnab.ExtendedBundle, name string, sourceType string, source c
 	return b
 }
 
+// savedOutput is an output that an earlier run saved for an installation.
+func savedOutput(installation string, name string, o storage.Output) storage.Output {
+	o.SchemaVersion = storage.DefaultInstallationSchemaVersion
+	o.Name, o.Namespace, o.Installation = name, "dev", installation
+	o.RunID, o.ResultID = "01OLDRUN", "01OLDRESULT"
+	return o
+}
+
 // valueOf is a parameter or credential with its value written out.
 func valueOf(name string, value string) secrets.SourceMap {
 	return secrets.SourceMap{Name: name, Source: secrets.Source{Strategy: host.SourceValue, Hint: value}}
@@ -775,5 +783,176 @@ func TestPorter_RunWorkflow_Vetting(t *testing.T) {
 		err := p.RunWorkflow(ctx, w)
 
 		requireRejected(t, p, f, w, err, "job 01APP parameter region combines references with other text, which is not supported yet")
+	})
+
+	t.Run("accepts a dropped parameter that an earlier job removed from the installation", func(t *testing.T) {
+		first := workflowJob("01INSTALL", "app")
+		second := workflowJob("01UPGRADE", "app", "01INSTALL")
+		second.Action = cnab.ActionUpgrade
+		first.Installation.Parameters.Parameters = secrets.StrategyList{valueOf("removed", "old")}
+		second.Installation.Parameters.Parameters = secrets.StrategyList{valueOf("removed", "old")}
+		w := workflowOf([]storage.Job{first}, []storage.Job{second})
+		p, f := newWorkflowTestPorter(t, bundlesFor(t, w))
+		addInstallation(t, p, "app", false, valueOf("removed", "old"))
+
+		require.NoError(t, p.RunWorkflow(ctx, w))
+
+		require.Len(t, f.ran, 2)
+	})
+
+	t.Run("rejects wiring to a sensitive output whose secret is missing", func(t *testing.T) {
+		db := workflowJob("01DB", "db")
+		app := workflowJob("01APP", "app", "01DB")
+		app.Installation.Parameters.Parameters = secrets.StrategyList{wiredToOutput("conn", "01DB", "conn")}
+		w, p, f := appWiredToSkippedDB(t, db, app, markParamSensitive(bundleWithStringParam("app", "conn"), "conn"))
+		require.NoError(t, p.Installations.InsertOutput(ctx, savedOutput("db", "conn", storage.Output{Key: "missing-conn"})))
+
+		err := p.RunWorkflow(ctx, w)
+
+		requireRejected(t, p, f, w, err, "job 01APP parameter conn")
+		require.ErrorContains(t, err, "secret not found")
+	})
+
+	// ownOutputApp is an app with a parameter that takes its value from an output
+	// of its own installation.
+	ownOutputApp := func() cnab.ExtendedBundle {
+		return sourceParam(bundleWithStringParam("app", "conn"), "conn", cnab.ParameterSourceTypeOutput,
+			cnab.OutputParameterSource{OutputName: "conn"})
+	}
+
+	// appWithSavedOutput is a db and an app, whose installation saved the output
+	// that the app's parameter takes its value from.
+	appWithSavedOutput := func(t *testing.T, appBundle cnab.ExtendedBundle, saved storage.Output) (storage.Workflow, *TestPorter, *fakeCNAB) {
+		app := workflowJob("01APP", "app", "01DB")
+		w, bundles := dbAndApp(t, app)
+		setJobBundle(t, bundles, app, appBundle)
+		p, f := newWorkflowTestPorter(t, bundles)
+		initStorage(p)
+		require.NoError(t, p.Installations.InsertOutput(ctx, savedOutput("app", "conn", saved)))
+		return w, p, f
+	}
+
+	t.Run("rejects a parameter source whose secret is missing", func(t *testing.T) {
+		w, p, f := appWithSavedOutput(t, requireParam(ownOutputApp(), "conn"), storage.Output{Key: "missing-conn"})
+
+		err := p.RunWorkflow(ctx, w)
+
+		requireRejected(t, p, f, w, err, "job 01APP parameter conn")
+		require.ErrorContains(t, err, "secret not found")
+	})
+
+	t.Run("rejects an optional parameter's source that cannot be read", func(t *testing.T) {
+		w, p, f := appWithSavedOutput(t, ownOutputApp(), storage.Output{Key: "missing-conn"})
+
+		err := p.RunWorkflow(ctx, w)
+
+		requireRejected(t, p, f, w, err, "job 01APP parameter conn")
+		require.ErrorContains(t, err, "secret not found")
+	})
+
+	t.Run("accepts an optional parameter's source without a value", func(t *testing.T) {
+		app := workflowJob("01APP", "app", "01DB")
+		w, bundles := dbAndApp(t, app)
+		setJobBundle(t, bundles, app, ownOutputApp())
+		p, f := newWorkflowTestPorter(t, bundles)
+
+		require.NoError(t, p.RunWorkflow(ctx, w))
+
+		require.Len(t, f.ran, 2)
+	})
+
+	t.Run("rejects a parameter source whose value was not persisted", func(t *testing.T) {
+		w, p, f := appWithSavedOutput(t, ownOutputApp(), storage.Output{PersistError: "secret store is down"})
+
+		err := p.RunWorkflow(ctx, w)
+
+		requireRejected(t, p, f, w, err, "job 01APP parameter conn")
+		require.ErrorContains(t, err, "secret store is down")
+	})
+
+	t.Run("accepts an unreadable output that an earlier job replaces", func(t *testing.T) {
+		db := workflowJob("01DB", "app-db")
+		app := workflowJob("01APP", "app", "01DB")
+		w := workflowOf([]storage.Job{db}, []storage.Job{app})
+		bundles := bundlesFor(t, w)
+		setJobBundle(t, bundles, db, bundleWithStringOutput("db", "connstr"))
+		setJobBundle(t, bundles, app, sourcedApp())
+		p, f := newWorkflowTestPorter(t, bundles)
+		initStorage(p)
+		require.NoError(t, p.Installations.InsertOutput(ctx, savedOutput("app-db", "connstr", storage.Output{Key: "missing-connstr"})))
+		f.onRun = func(args cnabprovider.ActionArguments) error {
+			if args.Installation.Name != "app-db" {
+				return nil
+			}
+			o := savedOutput("app-db", "connstr", storage.Output{Value: []byte("postgres://db:5432")})
+			o.RunID, o.ResultID = args.Run.ID, "01RESULT"
+			return p.Installations.InsertOutput(ctx, o)
+		}
+
+		require.NoError(t, p.RunWorkflow(ctx, w))
+
+		require.Len(t, f.ran, 2)
+	})
+
+	// finishedDB is db, then cache, then app, which needs an output that db's
+	// bundle declares.
+	finishedDB := func(t *testing.T, app storage.Job, appBundle cnab.ExtendedBundle) (storage.Workflow, *TestPorter, *fakeCNAB) {
+		db := workflowJob("01DB", "app-db")
+		w := workflowOf([]storage.Job{db}, []storage.Job{workflowJob("01CACHE", "cache", "01DB")}, []storage.Job{app})
+		bundles := bundlesFor(t, w)
+		setJobBundle(t, bundles, db, bundleWithStringOutput("db", "connstr"))
+		setJobBundle(t, bundles, app, appBundle)
+		p, f := newWorkflowTestPorter(t, bundles)
+		return w, p, f
+	}
+
+	t.Run("stops when a finished job did not save the output of a parameter source", func(t *testing.T) {
+		w, p, f := finishedDB(t, workflowJob("01APP", "app", "01CACHE"), sourcedApp())
+
+		err := p.RunWorkflow(ctx, w)
+
+		requireStoppedBeforeCache(t, p, f, w, err, "job 01APP requires parameter conn, which is not supplied")
+	})
+
+	t.Run("stops when a finished job did not persist a wired output", func(t *testing.T) {
+		app := workflowJob("01APP", "app", "01CACHE", "01DB")
+		app.Installation.Parameters.Parameters = secrets.StrategyList{wiredToOutput("conn", "01DB", "connstr")}
+		w, p, f := finishedDB(t, app, bundleWithStringParam("app", "conn"))
+		f.onRun = func(args cnabprovider.ActionArguments) error {
+			if args.Installation.Name != "app-db" {
+				return nil
+			}
+			o := savedOutput("app-db", "connstr", storage.Output{PersistError: "secret store is down"})
+			o.RunID, o.ResultID = args.Run.ID, "01RESULT"
+			return p.Installations.InsertOutput(ctx, o)
+		}
+
+		err := p.RunWorkflow(ctx, w)
+
+		requireStoppedBeforeCache(t, p, f, w, err, "secret store is down")
+	})
+
+	t.Run("ignores the job statuses of an earlier run of the workflow", func(t *testing.T) {
+		db := workflowJob("01DB", "db")
+		app := workflowJob("01APP", "app", "01DB")
+		app.Installation.Parameters.Parameters = secrets.StrategyList{wiredToOutput("conn", "01DB", "connstr")}
+		w := workflowOf([]storage.Job{db}, []storage.Job{app})
+		w.Status.Jobs = map[string]storage.JobStatus{"01DB": {Status: cnab.StatusSucceeded}}
+		bundles := bundlesFor(t, w)
+		setJobBundle(t, bundles, db, bundleWithStringOutput("db", "connstr"))
+		setJobBundle(t, bundles, app, bundleWithStringParam("app", "conn"))
+		p, f := newWorkflowTestPorter(t, bundles)
+		f.onRun = func(args cnabprovider.ActionArguments) error {
+			if args.Installation.Name != "db" {
+				return nil
+			}
+			o := savedOutput("db", "connstr", storage.Output{Value: []byte("postgres://db:5432")})
+			o.RunID, o.ResultID = args.Run.ID, "01RESULT"
+			return p.Installations.InsertOutput(ctx, o)
+		}
+
+		require.NoError(t, p.RunWorkflow(ctx, w))
+
+		require.Len(t, f.ran, 2)
 	})
 }

@@ -512,7 +512,7 @@ func TestPorter_RunWorkflow(t *testing.T) {
 
 		err := p.RunWorkflow(ctx, w)
 
-		require.ErrorContains(t, err, "job 01APP credential token is wired to output token, which job 01DB does not produce")
+		require.ErrorContains(t, err, "job 01APP credential token: output token of dev/db could not be persisted: secret store was down")
 		require.Empty(t, f.ran)
 	})
 
@@ -590,6 +590,7 @@ func TestPorter_RunWorkflow(t *testing.T) {
 			if args.Installation.Name != "db" {
 				return nil
 			}
+			require.NoError(t, p.Secrets.Create(ctx, secrets.SourceSecret, "db-token-key", "abc123"))
 			return p.Installations.InsertOutput(ctx, storage.Output{
 				SchemaVersion: storage.DefaultInstallationSchemaVersion,
 				Name:          "token", Namespace: "dev", Installation: "db",
