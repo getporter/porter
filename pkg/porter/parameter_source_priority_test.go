@@ -51,8 +51,7 @@ func TestResolveParameterSources_Priority(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			p := NewTestPorter(t)
-			defer p.Close()
+			p := &Porter{Sanitizer: storage.NewSanitizer(nil, nil)}
 
 			priority := []string{cnab.ParameterSourceTypeOutput, cnab.ParameterSourceTypeDependencyOutput}
 			installations := []string{"app", "app-database"}
@@ -101,6 +100,59 @@ func TestResolveParameterSources_Priority(t *testing.T) {
 			}
 			assert.Equal(t, tc.want, got)
 			assert.Equal(t, installations[:tc.wantLookups], lookups)
+		})
+	}
+}
+
+func TestResolveParameterSources_PersistError(t *testing.T) {
+	t.Parallel()
+	for _, dependencyFirst := range []bool{false, true} {
+		name := "installation output"
+		if dependencyFirst {
+			name = "dependency output"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			priority := []string{cnab.ParameterSourceTypeOutput, cnab.ParameterSourceTypeDependencyOutput}
+			if dependencyFirst {
+				priority[0], priority[1] = priority[1], priority[0]
+			}
+			bun := cnab.NewBundle(bundle.Bundle{
+				Custom: map[string]interface{}{
+					cnab.ParameterSourcesExtensionKey: cnab.ParameterSources{
+						"state": {
+							Priority: priority,
+							Sources: cnab.ParameterSourceMap{
+								cnab.ParameterSourceTypeOutput:           cnab.OutputParameterSource{OutputName: "state"},
+								cnab.ParameterSourceTypeDependencyOutput: cnab.DependencyOutputParameterSource{Dependency: "database", OutputName: "state"},
+							},
+						},
+					},
+				},
+				Parameters:  map[string]bundle.Parameter{"state": {Definition: "state"}},
+				Definitions: definition.Definitions{"state": {Type: "string"}},
+			})
+			lookups := 0
+			p := &Porter{
+				Sanitizer: storage.NewSanitizer(nil, nil),
+				Installations: parameterSourceOutputProvider{
+					getLastOutput: func(_ context.Context, _, _, name string) (storage.Output, error) {
+						lookups++
+						return storage.Output{Name: name, PersistError: "secret store unavailable"}, nil
+					},
+				},
+			}
+			installation := storage.NewInstallation("dev", "app")
+			_, err := p.resolveParameterSources(context.Background(), bun, installation, nil)
+			require.ErrorContains(t, err, `output "state" failed to persist`)
+			require.ErrorContains(t, err, "secret store unavailable")
+			assert.Equal(t, 1, lookups)
+
+			lookups = 0
+			values, err := p.resolveParameterSources(context.Background(), bun, installation, map[string]string{"state": "provided"})
+			require.NoError(t, err)
+			assert.NotContains(t, values, "state")
+			assert.Zero(t, lookups)
 		})
 	}
 }
