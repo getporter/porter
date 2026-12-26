@@ -266,6 +266,24 @@ test_repeated_install() {
     assert_installed amd64
 }
 
+test_incomplete_script() {
+    # A download of the installer that stops early must fail before any of it runs.
+    local lines n
+    lines=$(wc -l < "$installer")
+    seed_installation
+    for ((n = 2; n < lines; n++)); do
+        status=0
+        head -n "$n" "$installer" | /bin/bash > "$output" 2>&1 || status=$?
+        if [[ "$status" == 0 ]] || grep -Fq 'Installing porter' "$output" || [[ -s "$TEST_DOWNLOADS" ]]; then
+            echo "The first $n lines of the installer ran" >&2
+            cat "$output" >&2
+            exit 1
+        fi
+        assert_preserved
+        assert_clean
+    done
+}
+
 passed=0
 failed=0
 run_test() {
@@ -307,6 +325,7 @@ run_test mixin_failure_and_retry test_mixin_failure
 run_test custom_settings test_custom_settings
 run_test default_home_spaces test_default_home
 run_test repeated_install test_repeated_install
+run_test incomplete_script test_incomplete_script
 
 echo "$passed passed, $failed failed"
 [[ "$failed" == 0 ]]
