@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+{
+# The rest of this script is one group in braces. bash reads a group up to its
+# closing brace before it runs any of it. Piped in from curl, a download that
+# stops early is then a syntax error and nothing runs. Read line by line, bash
+# would run the part that arrived and exit 0 with Porter half installed.
 set -euo pipefail
 
 # Installs the porter CLI for a single user.
@@ -74,3 +79,4 @@ echo "Add porter to your path by adding the following line to your ~/.bash_profi
 # Expand PATH when the user runs this command, not while installing.
 # shellcheck disable=SC2016
 printf 'export PATH="$PATH":%q\n' "$PORTER_HOME"
+}
