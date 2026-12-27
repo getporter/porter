@@ -46,6 +46,7 @@
       "inspect_dependencies_test",
       "lifecycle_integration_test",
       "outputs_test",
+      "parameter_source_persist_error_test",
       "uninstall_test"
     ]
   },
