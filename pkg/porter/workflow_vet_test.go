@@ -955,4 +955,153 @@ func TestPorter_RunWorkflow_Vetting(t *testing.T) {
 
 		require.Len(t, f.ran, 2)
 	})
+
+	// wiredToValue is a parameter wired to another job's parameter or credential.
+	wiredToValue := func(name string, jobID string, kind storage.WiringKind, value string) secrets.SourceMap {
+		return secrets.SourceMap{Name: name, Source: secrets.Source{Strategy: storage.WorkflowWiringStrategy,
+			Hint: "workflow.jobs." + jobID + "." + string(kind) + "." + value}}
+	}
+
+	// passedOn is db, then cache, which passes on db's output as its own
+	// parameter, then mid, then app, which takes that parameter.
+	passedOn := func(t *testing.T, cacheAction string, sensitive bool) (storage.Workflow, *TestPorter, *fakeCNAB) {
+		cacheJob := workflowJob("01CACHE", "cache", "01DB")
+		cacheJob.Action = cacheAction
+		cacheJob.Installation.Parameters.Parameters = secrets.StrategyList{wiredToOutput("conn", "01DB", "conn")}
+		app := workflowJob("01APP", "app", "01MID", "01CACHE")
+		app.Installation.Parameters.Parameters = secrets.StrategyList{wiredToValue("conn", "01CACHE", storage.WiringParameter, "conn")}
+		db := workflowJob("01DB", "db")
+		w := workflowOf([]storage.Job{db}, []storage.Job{cacheJob}, []storage.Job{workflowJob("01MID", "mid", "01CACHE")}, []storage.Job{app})
+		bundles := bundlesFor(t, w)
+		dbBundle, cacheBundle := bundleWithStringOutput("db", "conn"), bundleWithStringParam("cache", "conn")
+		if sensitive {
+			dbBundle, cacheBundle = markOutputSensitive(dbBundle, "conn"), markParamSensitive(cacheBundle, "conn")
+		}
+		setJobBundle(t, bundles, db, dbBundle)
+		setJobBundle(t, bundles, cacheJob, cacheBundle)
+		setJobBundle(t, bundles, app, bundleWithStringParam("app", "conn"))
+		p, f := newWorkflowTestPorter(t, bundles)
+		initStorage(p)
+		if cacheAction == storage.JobActionSkip {
+			addInstallation(t, p, "cache", true)
+		}
+		return w, p, f
+	}
+
+	t.Run("stops when a finished job did not save an output passed on by a skipped job", func(t *testing.T) {
+		w, p, f := passedOn(t, storage.JobActionSkip, false)
+
+		err := p.RunWorkflow(ctx, w)
+
+		require.ErrorContains(t, err, "job 01APP parameter conn is wired to output conn, which job 01DB does not produce")
+		require.Len(t, f.ran, 1, "no bundle should run once a later job can't be run")
+	})
+
+	for _, action := range []string{storage.JobActionSkip, cnab.ActionInstall} {
+		t.Run("rejects wiring a sensitive output passed on by a job with action "+action, func(t *testing.T) {
+			w, p, f := passedOn(t, action, true)
+			if action == storage.JobActionSkip {
+				// The output that db saved earlier, which the skipped job passed on
+				require.NoError(t, p.Secrets.Create(ctx, secrets.SourceSecret, "db-conn", "topsecret"))
+				require.NoError(t, p.Installations.InsertOutput(ctx, savedOutput("db", "conn", storage.Output{Key: "db-conn"})))
+			}
+
+			err := p.RunWorkflow(ctx, w)
+
+			requireRejected(t, p, f, w, err, "job 01APP parameter conn is not sensitive, but is wired to sensitive output conn of job 01DB")
+		})
+	}
+
+	// secretFrom is db, which has a sensitive parameter and a credential, then
+	// cache, which is skipped and passes on the parameter, then app, which takes
+	// the source as its parameter.
+	secretFrom := func(t *testing.T, source secrets.SourceMap, appBundle cnab.ExtendedBundle) (storage.Workflow, *TestPorter, *fakeCNAB) {
+		db := workflowJob("01DB", "db")
+		db.Installation.Parameters.Parameters = secrets.StrategyList{valueOf("password", "topsecret")}
+		db.Credentials = secrets.StrategyList{valueOf("token", "abc123")}
+		cacheJob := workflowJob("01CACHE", "cache", "01DB")
+		cacheJob.Action = storage.JobActionSkip
+		cacheJob.Installation.Parameters.Parameters = secrets.StrategyList{wiredToValue("password", "01DB", storage.WiringParameter, "password")}
+		app := workflowJob("01APP", "app", "01CACHE", "01DB")
+		app.Installation.Parameters.Parameters = secrets.StrategyList{source}
+		w := workflowOf([]storage.Job{db}, []storage.Job{cacheJob}, []storage.Job{app})
+		bundles := bundlesFor(t, w)
+		setJobBundle(t, bundles, db, declareCredentials(markParamSensitive(bundleWithStringParam("db", "password"), "password"), "token"))
+		setJobBundle(t, bundles, app, appBundle)
+		p, f := newWorkflowTestPorter(t, bundles)
+		addInstallation(t, p, "cache", true)
+		return w, p, f
+	}
+
+	for _, secret := range []struct {
+		name   string
+		source secrets.SourceMap
+		msg    string
+	}{
+		{"a credential", wiredToValue("conn", "01DB", storage.WiringCredential, "token"), "sensitive credential token of job 01DB"},
+		{"a sensitive parameter", wiredToValue("conn", "01DB", storage.WiringParameter, "password"), "sensitive parameter password of job 01DB"},
+		{"a passed on sensitive parameter", wiredToValue("conn", "01CACHE", storage.WiringParameter, "password"), "sensitive parameter password of job 01DB"},
+	} {
+		t.Run("rejects wiring "+secret.name+" to a parameter that is not sensitive", func(t *testing.T) {
+			w, p, f := secretFrom(t, secret.source, bundleWithStringParam("app", "conn"))
+
+			err := p.RunWorkflow(ctx, w)
+
+			requireRejected(t, p, f, w, err, "job 01APP parameter conn is not sensitive, but is wired to "+secret.msg)
+		})
+
+		t.Run("accepts wiring "+secret.name+" to a sensitive parameter", func(t *testing.T) {
+			w, p, f := secretFrom(t, secret.source, markParamSensitive(bundleWithStringParam("app", "conn"), "conn"))
+
+			require.NoError(t, p.RunWorkflow(ctx, w))
+
+			require.Len(t, f.ran, 2)
+		})
+	}
+
+	t.Run("continues when the bundle of a finished job can no longer be resolved", func(t *testing.T) {
+		app := workflowJob("01APP", "app", "01DB")
+		app.Installation.Parameters.Parameters = secrets.StrategyList{wiredToOutput("conn", "01DB", "conn")}
+		w, bundles := dbAndApp(t, app)
+		db := w.Stages[0].Jobs["01DB"]
+		setJobBundle(t, bundles, db, bundleWithStringOutput("db", "conn"))
+		setJobBundle(t, bundles, app, bundleWithStringParam("app", "conn"))
+		p, f := newWorkflowTestPorter(t, bundles)
+		dbRef, _, err := db.Installation.Bundle.GetBundleReference()
+		require.NoError(t, err)
+		f.onRun = func(args cnabprovider.ActionArguments) error {
+			if args.Installation.Name != "db" {
+				return nil
+			}
+			// The bundle is gone from both the cache and the registry
+			p.TestCache.FindBundleMock = func(cnab.OCIReference) (cache.CachedBundle, bool, error) {
+				return cache.CachedBundle{}, false, nil
+			}
+			delete(bundles, dbRef.String())
+			o := savedOutput("db", "conn", storage.Output{Value: []byte("db:5432")})
+			o.RunID, o.ResultID = args.Run.ID, "01RESULT"
+			return p.Installations.InsertOutput(ctx, o)
+		}
+
+		require.NoError(t, p.RunWorkflow(ctx, w))
+
+		require.Len(t, f.ran, 2)
+	})
+
+	t.Run("accepts an upgrade that drops a parameter that an earlier job adds to the installation", func(t *testing.T) {
+		first := workflowJob("01INSTALL", "app")
+		second := workflowJob("01UPGRADE", "app", "01INSTALL")
+		second.Action = cnab.ActionUpgrade
+		second.Installation.Bundle.Version = "v2.0.0"
+		first.Installation.Parameters.Parameters = secrets.StrategyList{valueOf("color", "red")}
+		second.Installation.Parameters.Parameters = secrets.StrategyList{valueOf("color", "red")}
+		w := workflowOf([]storage.Job{first}, []storage.Job{second})
+		bundles := bundlesFor(t, w)
+		setJobBundle(t, bundles, first, bundleWithStringParam("app", "color"))
+		p, f := newWorkflowTestPorter(t, bundles)
+
+		require.NoError(t, p.RunWorkflow(ctx, w))
+
+		require.Len(t, f.ran, 2)
+	})
 }

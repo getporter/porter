@@ -19,6 +19,9 @@ import (
 // pass vetJob. Every problem that is found is returned.
 func (p *Porter) vetWorkflow(ctx context.Context, w storage.Workflow) error {
 	problems := []error{p.checkDockerHostAccess(w), p.checkJobActions(ctx, w)}
+	// What earlier jobs pass to an installation is saved on it before a later
+	// job runs
+	planned := make(map[string]secrets.StrategyList)
 	for _, job := range jobsInRunOrder(w) {
 		if job.Action == storage.JobActionSkip {
 			problems = append(problems, p.checkWiredOutputs(ctx, w, job, true))
@@ -26,18 +29,20 @@ func (p *Porter) vetWorkflow(ctx context.Context, w storage.Workflow) error {
 		}
 		def, resolved, err := p.vetJob(ctx, w, job)
 		problems = append(problems, err)
+		installation := job.Installation.Namespace + "/" + job.Installation.Name
 		if resolved {
-			// Only before anything runs: a job removes the parameters that its
-			// bundle dropped from the installation, and after that they look
-			// like new ones
-			problems = append(problems, p.checkUndeclaredParameters(ctx, job, def))
+			// Only before anything runs: both depend on the plan alone, and a
+			// job removes the parameters that its bundle dropped from the
+			// installation, after which they look like new ones
+			problems = append(problems, p.checkUndeclaredParameters(ctx, job, def, planned[installation]), p.checkWiredSecrets(ctx, w, job, def))
 		}
+		planned[installation] = append(planned[installation], job.Installation.Parameters.Parameters...)
 	}
 	return errors.Join(problems...)
 }
 
-// checkWiredOutputs checks that every output that a job is wired to will exist
-// when the job needs it. A job that has yet to run must have a bundle that
+// checkWiredOutputs checks that every output that a job is wired to, directly
+// or through other jobs, will exist when the job needs it. A job that has yet to run must have a bundle that
 // declares the output. A job that is skipped, or has already run, produces
 // nothing more, so its installation must have saved it. resolved is false when
 // the consuming job's bundle couldn't be resolved, so what depends on it isn't
@@ -50,7 +55,10 @@ func (p *Porter) checkWiredOutputs(ctx context.Context, w storage.Workflow, job 
 	}
 	for _, field := range []string{"parameter", "credential"} {
 		for _, m := range wired[field] {
-			ref, isWired, err := storage.ParseWiringRef(m.Source)
+			// Another job, such as a skipped one, can pass a value on, so check
+			// the output that it comes from
+			src, _ := followWiring(w, m)
+			ref, isWired, err := storage.ParseWiringRef(src.Source)
 			if err != nil {
 				problems = append(problems, fmt.Errorf("job %s %s %s has an %w", job.ID, field, m.Name, err))
 				continue
@@ -75,12 +83,51 @@ func (p *Porter) checkWiredOutputs(ctx context.Context, w storage.Workflow, job 
 	return errors.Join(problems...)
 }
 
+// checkWiredSecrets rejects a parameter that isn't sensitive and takes its
+// value from another job's credential or sensitive parameter, directly or
+// through other jobs. Sensitive outputs are checked by checkWiredOutputs.
+func (p *Porter) checkWiredSecrets(ctx context.Context, w storage.Workflow, job storage.Job, def cnab.ExtendedBundle) error {
+	var problems []error
+	for _, m := range job.Installation.Parameters.Parameters {
+		if def.IsSensitiveParameter(m.Name) {
+			continue
+		}
+		for src := m; isWiredSource(src); {
+			// Outputs end the chain, and parse errors are reported by checkWiredOutputs
+			ref, _, err := storage.ParseWiringRef(src.Source)
+			if err != nil || ref.Kind == storage.WiringOutput {
+				break
+			}
+			kind, secret := "credential", true
+			if ref.Kind == storage.WiringParameter {
+				producer, _ := w.FindJob(ref.JobID)
+				bun, err := p.resolveJobBundle(ctx, producer)
+				if err != nil {
+					problems = append(problems, err)
+					break
+				}
+				kind, secret = "parameter", bun.IsSensitiveParameter(ref.Name)
+			}
+			if secret {
+				problems = append(problems, fmt.Errorf("job %s parameter %s is not sensitive, but is wired to sensitive %s %s of job %s", job.ID, m.Name, kind, ref.Name, ref.JobID))
+				break
+			}
+			next, ok := w.WiringSource(ref)
+			if !ok {
+				break
+			}
+			src = next
+		}
+	}
+	return errors.Join(problems...)
+}
+
 // checkSensitiveWiring rejects wiring a sensitive output to a parameter that
 // is not sensitive. The value of a parameter that isn't sensitive is saved on
 // the run in plaintext, which would expose a value that the bundle protects.
 func (p *Porter) checkSensitiveWiring(ctx context.Context, w storage.Workflow, job storage.Job, param string, ref storage.WiringRef) error {
 	producer, _ := w.FindJob(ref.JobID)
-	sensitive, err := p.isOutputSensitive(ctx, producer, ref.Name)
+	sensitive, err := p.isOutputSensitive(ctx, w, producer, ref.Name)
 	if err != nil {
 		return err
 	}
@@ -99,9 +146,10 @@ func (p *Porter) checkSensitiveWiring(ctx context.Context, w storage.Workflow, j
 }
 
 // isOutputSensitive determines if the output of a job is sensitive. A job
-// that is skipped doesn't run, so its output is the one already saved.
-func (p *Porter) isOutputSensitive(ctx context.Context, producer storage.Job, output string) (bool, error) {
-	if producer.Action == storage.JobActionSkip {
+// that is skipped, or has already run, produces nothing more, so its output is
+// the one that is saved.
+func (p *Porter) isOutputSensitive(ctx context.Context, w storage.Workflow, producer storage.Job, output string) (bool, error) {
+	if !isPending(w, producer) {
 		saved, err := p.Installations.GetLastOutput(ctx, producer.Installation.Namespace, producer.Installation.Name, output)
 		if err != nil {
 			return false, err
@@ -276,9 +324,10 @@ func (p *Porter) vetWorkflowJob(ctx context.Context, w storage.Workflow, job sto
 
 // checkUndeclaredParameters checks the parameters that the job passes to its
 // bundle. The run drops one that the bundle doesn't declare. That is expected
-// of a parameter that the installation already has, such as one removed by a
-// newer version of the bundle. Any other one is a mistake in the plan.
-func (p *Porter) checkUndeclaredParameters(ctx context.Context, job storage.Job, def cnab.ExtendedBundle) error {
+// of a parameter that the installation already has, or that an earlier job
+// gives it, such as one removed by a newer version of the bundle. Any other one
+// is a mistake in the plan.
+func (p *Porter) checkUndeclaredParameters(ctx context.Context, job storage.Job, def cnab.ExtendedBundle, planned secrets.StrategyList) error {
 	saved, err := p.Installations.GetInstallation(ctx, job.Installation.Namespace, job.Installation.Name)
 	if err != nil && !errors.Is(err, storage.ErrNotFound{}) {
 		return fmt.Errorf("job %s: %w", job.ID, err)
@@ -289,7 +338,8 @@ func (p *Porter) checkUndeclaredParameters(ctx context.Context, job storage.Job,
 		if _, ok := def.Parameters[param.Name]; ok {
 			continue
 		}
-		if isWiredSource(param) || !saved.Parameters.Parameters.Contains(param.Name) {
+		known := saved.Parameters.Parameters.Contains(param.Name) || planned.Contains(param.Name)
+		if isWiredSource(param) || !known {
 			problems = append(problems, fmt.Errorf("job %s passes parameter %s, which its bundle does not declare", job.ID, param.Name))
 		}
 	}
