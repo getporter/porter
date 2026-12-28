@@ -21,6 +21,7 @@
     "name": "shard-3",
     "files": [
       "cli_test",
+      "credential_default_sources_test",
       "dependenciesv1_test",
       "driver_test",
       "install_test",
