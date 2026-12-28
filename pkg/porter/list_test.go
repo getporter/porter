@@ -9,8 +9,10 @@ import (
 	"get.porter.sh/porter/pkg/printer"
 	"get.porter.sh/porter/pkg/secrets"
 	"get.porter.sh/porter/pkg/storage"
+	"get.porter.sh/porter/pkg/yaml"
 	"github.com/cnabio/cnab-go/bundle"
 	"github.com/cnabio/cnab-go/bundle/definition"
+	"github.com/cnabio/cnab-go/secrets/host"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -273,6 +275,29 @@ func TestDisplayInstallation_ConvertToInstallation(t *testing.T) {
 	require.Equal(t, cnab.ActionUpgrade, convertedInstallation.Status.Action, "invalid last action")
 	require.Equal(t, cnab.StatusRunning, convertedInstallation.Status.ResultStatus, "invalid last status")
 
+}
+
+func TestDisplayInstallation_ConvertToInstallation_ParameterSourcesAreValues(t *testing.T) {
+	t.Parallel()
+
+	// An installation file can't choose a parameter's source, such as porter,
+	// which is reserved for workflow wiring
+	var input DisplayInstallation
+	err := yaml.Unmarshal([]byte(`
+name: mybuns
+parameters:
+  connStr:
+    porter: workflow.jobs.mysql.outputs.connStr
+`), &input)
+	require.NoError(t, err)
+
+	inst, err := input.ConvertToInstallation()
+	require.NoError(t, err)
+
+	require.Len(t, inst.Parameters.Parameters, 1)
+	source := inst.Parameters.Parameters[0].Source
+	assert.Equal(t, host.SourceValue, source.Strategy)
+	assert.JSONEq(t, `{"porter":"workflow.jobs.mysql.outputs.connStr"}`, source.Hint)
 }
 
 func TestPorter_PrintInstallations(t *testing.T) {
