@@ -19,9 +19,11 @@ import (
 	"get.porter.sh/porter/pkg/portercontext"
 	"get.porter.sh/porter/pkg/tgz"
 	"get.porter.sh/porter/tests"
+	"github.com/carolynvs/aferox"
 	"github.com/cnabio/cnab-go/bundle"
 	"github.com/cnabio/cnab-go/bundle/definition"
 	"github.com/cnabio/cnab-to-oci/relocation"
+	"github.com/spf13/afero"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1369,6 +1371,55 @@ install:
 
 	// Clean up
 	require.NoError(t, testConfig.FileSystem.Remove("/porter/state.tgz"))
+}
+
+func TestStateBagUnpack_ExistingState(t *testing.T) {
+	const manifestYaml = `schemaVersion: 1.0.0-alpha.2
+state:
+- name: current
+  path: /path/to/current
+
+install:
+- mymixin:
+    Parameters:
+      Thing: test
+`
+	const defaultContent = "a default that is part of the bundle image"
+
+	setup := func(t *testing.T, stateArchive []byte) (*RuntimeManifest, aferox.Aferox) {
+		testConfig := config.NewTestConfig(t)
+		rm := runtimeManifestFromStepYaml(t, testConfig, manifestYaml)
+		// The in-memory filesystem accepts an empty path, use real files
+		rm.config.FileSystem = aferox.NewAferox("/", afero.NewBasePathFs(afero.NewOsFs(), t.TempDir()))
+		fs := rm.config.FileSystem
+		require.NoError(t, fs.MkdirAll("/porter", pkg.FileModeDirectory))
+		require.NoError(t, fs.WriteFile("/porter/state.tgz", stateArchive, pkg.FileModeWritable))
+		require.NoError(t, fs.MkdirAll("/path/to", pkg.FileModeDirectory))
+		require.NoError(t, fs.WriteFile("/path/to/current", []byte(defaultContent), pkg.FileModeWritable))
+		return rm, fs
+	}
+
+	t.Run("variable is no longer declared", func(t *testing.T) {
+		rm, fs := setup(t, createTestStateArchive(t, "removed", "old"))
+		require.NoError(t, rm.Initialize(context.Background()))
+		content, err := fs.ReadFile("/path/to/current")
+		require.NoError(t, err)
+		assert.Equal(t, defaultContent, string(content))
+	})
+
+	t.Run("replaces a longer file", func(t *testing.T) {
+		rm, fs := setup(t, createTestStateArchive(t, "current", "saved"))
+		require.NoError(t, rm.Initialize(context.Background()))
+		content, err := fs.ReadFile("/path/to/current")
+		require.NoError(t, err)
+		assert.Equal(t, "saved", string(content))
+	})
+
+	t.Run("archive is cut off", func(t *testing.T) {
+		archive := createTestStateArchive(t, "current", "saved")
+		rm, _ := setup(t, archive[:len(archive)/2])
+		require.ErrorContains(t, rm.Initialize(context.Background()), "error reading the statefile")
+	})
 }
 
 // createTestStateArchive creates a tar.gz archive with the given state file
