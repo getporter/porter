@@ -21,6 +21,8 @@ import (
 // RunWorkflow runs the execution plan described by a workflow: its stages
 // in order, and the jobs within each stage one at a time. The workflow's
 // status is saved as each job progresses so that it can be monitored.
+//
+// Running a workflow again runs only the jobs that haven't succeeded.
 func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 	ctx, span := tracing.StartSpan(ctx)
 	defer span.EndSpan()
@@ -32,23 +34,29 @@ func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 		return span.Error(fmt.Errorf("invalid workflow: %w", err))
 	}
 
-	// No job has run yet, whatever an earlier run of this workflow recorded
-	w.Status.Jobs = nil
+	// Only what was saved says what has run, not the caller's status
+	statuses, err := p.savedJobStatuses(ctx, w)
+	if err != nil {
+		return span.Error(err)
+	}
+	w.Status.Jobs = statuses
 	if err := p.vetWorkflow(ctx, w); err != nil {
 		return span.Error(fmt.Errorf("invalid workflow: %w", err))
 	}
 
 	// The workflow is saved as it runs, so keep sensitive values out of it
-	w, err := p.sanitizeWorkflow(ctx, w)
+	w, err = p.sanitizeWorkflow(ctx, w)
 	if err != nil {
 		return span.Error(err)
 	}
 
 	w.Status.Status = cnab.StatusPending
-	w.Status.Jobs = make(map[string]storage.JobStatus)
 	for _, stage := range w.Stages {
 		for id := range stage.Jobs {
-			w.Status.Jobs[id] = storage.JobStatus{Status: cnab.StatusPending}
+			if !isDone(w, id) {
+				// The job runs again, keeping the results of earlier attempts
+				w.Status.Jobs[id] = storage.JobStatus{Status: cnab.StatusPending, ResultIDs: w.Status.Jobs[id].ResultIDs}
+			}
 		}
 	}
 	w.Status.Modified = time.Now()
@@ -62,7 +70,9 @@ func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 		return span.Error(err)
 	}
 
-	jobs := jobsInRunOrder(w)
+	jobs := slices.DeleteFunc(jobsInRunOrder(w), func(job storage.Job) bool {
+		return isDone(w, job.ID)
+	})
 	for i, job := range jobs {
 		var err error
 		// What was checked before the first job may have changed since
@@ -82,6 +92,56 @@ func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 
 	w.Status.Status = cnab.StatusSucceeded
 	return span.Error(p.saveWorkflow(ctx, &w))
+}
+
+// savedJobStatuses returns the status of the workflow's jobs from earlier runs
+// of the workflow, brought up to date with the results of their runs.
+func (p *Porter) savedJobStatuses(ctx context.Context, w storage.Workflow) (map[string]storage.JobStatus, error) {
+	statuses := make(map[string]storage.JobStatus)
+	saved, err := p.Workflows.GetWorkflow(ctx, w.Namespace, w.ID)
+	if errors.Is(err, storage.ErrNotFound{}) {
+		return statuses, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("could not get workflow %s: %w", w.ID, err)
+	}
+	for id, status := range saved.Status.Jobs {
+		if _, ok := w.FindJob(id); !ok {
+			continue
+		}
+		if statuses[id], err = p.recoverJobStatus(ctx, status); err != nil {
+			return nil, fmt.Errorf("job %s: %w", id, err)
+		}
+	}
+	return statuses, nil
+}
+
+// recoverJobStatus adds the results of a job's last run that its status is
+// missing, for example because porter stopped while the bundle was running. The
+// job succeeded when its run did, even if something failed afterwards.
+func (p *Porter) recoverJobStatus(ctx context.Context, status storage.JobStatus) (storage.JobStatus, error) {
+	if status.Status == cnab.StatusSucceeded || status.RunID == "" {
+		return status, nil
+	}
+
+	results, err := p.Installations.ListResults(ctx, status.RunID)
+	if err != nil {
+		return status, fmt.Errorf("could not list the results of run %s: %w", status.RunID, err)
+	}
+	for _, r := range results {
+		if !slices.Contains(status.ResultIDs, r.ID) {
+			status.ResultIDs = append(status.ResultIDs, r.ID)
+		}
+		if r.Status == cnab.StatusSucceeded {
+			status.Status, status.ResultID, status.Message = cnab.StatusSucceeded, r.ID, ""
+		}
+	}
+	return status, nil
+}
+
+// isDone determines if a job has already succeeded.
+func isDone(w storage.Workflow, jobID string) bool {
+	return w.Status.Jobs[jobID].Status == cnab.StatusSucceeded
 }
 
 // jobsInRunOrder lists the jobs of a workflow in the order that they run.
@@ -489,12 +549,9 @@ func (p *Porter) recordJobResults(ctx context.Context, w *storage.Workflow, jobI
 	}
 
 	w.UpdateJob(jobID, func(s *storage.JobStatus) {
-		s.ResultIDs = nil
 		for _, r := range results {
 			s.ResultIDs = append(s.ResultIDs, r.ID)
-		}
-		if len(s.ResultIDs) > 0 {
-			s.ResultID = s.ResultIDs[len(s.ResultIDs)-1]
+			s.ResultID = r.ID
 		}
 	})
 	return nil

@@ -23,13 +23,17 @@ func (p *Porter) vetWorkflow(ctx context.Context, w storage.Workflow) error {
 	// job runs
 	planned := make(map[string]secrets.StrategyList)
 	for _, job := range jobsInRunOrder(w) {
+		installation := job.Installation.Namespace + "/" + job.Installation.Name
+		if isDone(w, job.ID) {
+			planned[installation] = append(planned[installation], job.Installation.Parameters.Parameters...)
+			continue
+		}
 		if job.Action == storage.JobActionSkip {
 			problems = append(problems, p.checkWiredOutputs(ctx, w, job, true))
 			continue
 		}
 		def, resolved, err := p.vetJob(ctx, w, job)
 		problems = append(problems, err)
-		installation := job.Installation.Namespace + "/" + job.Installation.Name
 		if resolved {
 			// Only before anything runs: both depend on the plan alone, and a
 			// job removes the parameters that its bundle dropped from the
@@ -192,7 +196,7 @@ func (p *Porter) jobProducesOutput(ctx context.Context, w storage.Workflow, ref 
 
 // isPending determines if a job has yet to run its bundle.
 func isPending(w storage.Workflow, job storage.Job) bool {
-	return job.Action != storage.JobActionSkip && w.Status.Jobs[job.ID].Status != cnab.StatusSucceeded
+	return job.Action != storage.JobActionSkip && !isDone(w, job.ID)
 }
 
 // checkSavedOutput checks that an installation has a saved output whose value
@@ -262,6 +266,10 @@ func (p *Porter) checkJobActions(ctx context.Context, w storage.Workflow) error 
 
 	var problems []error
 	for _, job := range jobsInRunOrder(w) {
+		// What a finished job did is already recorded on its installation
+		if isDone(w, job.ID) {
+			continue
+		}
 		name := job.Installation.Namespace + "/" + job.Installation.Name
 		s, seen := states[name]
 		if !seen {
