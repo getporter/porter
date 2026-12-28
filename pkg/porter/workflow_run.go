@@ -35,7 +35,7 @@ func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 	}
 
 	// Only what was saved says what has run, not the caller's status
-	statuses, err := p.savedJobStatuses(ctx, w)
+	statuses, succeeded, err := p.savedJobs(ctx, w)
 	if err != nil {
 		return span.Error(err)
 	}
@@ -45,7 +45,7 @@ func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 	}
 
 	// The workflow is saved as it runs, so keep sensitive values out of it
-	w, err = p.sanitizeWorkflow(ctx, w)
+	w, err = p.sanitizeWorkflow(ctx, w, succeeded)
 	if err != nil {
 		return span.Error(err)
 	}
@@ -94,17 +94,19 @@ func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 	return span.Error(p.saveWorkflow(ctx, &w))
 }
 
-// savedJobStatuses returns the status of the workflow's jobs from earlier runs
-// of the workflow, brought up to date with the results of their runs. A job
-// that succeeded isn't run again, so it is an error to have changed it since.
-func (p *Porter) savedJobStatuses(ctx context.Context, w storage.Workflow) (map[string]storage.JobStatus, error) {
+// savedJobs returns the status of the workflow's jobs from earlier runs of the
+// workflow, brought up to date with the results of their runs, and the jobs
+// that succeeded as they were saved. A job that succeeded isn't run again, so
+// it is an error to have changed it since.
+func (p *Porter) savedJobs(ctx context.Context, w storage.Workflow) (map[string]storage.JobStatus, map[string]storage.Job, error) {
 	statuses := make(map[string]storage.JobStatus)
+	succeeded := make(map[string]storage.Job)
 	saved, err := p.Workflows.GetWorkflow(ctx, w.Namespace, w.ID)
 	if errors.Is(err, storage.ErrNotFound{}) {
-		return statuses, nil
+		return statuses, succeeded, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("could not get workflow %s: %w", w.ID, err)
+		return nil, nil, fmt.Errorf("could not get workflow %s: %w", w.ID, err)
 	}
 	for id, status := range saved.Status.Jobs {
 		job, ok := w.FindJob(id)
@@ -112,7 +114,7 @@ func (p *Porter) savedJobStatuses(ctx context.Context, w storage.Workflow) (map[
 			continue
 		}
 		if statuses[id], err = p.recoverJobStatus(ctx, status); err != nil {
-			return nil, fmt.Errorf("job %s: %w", id, err)
+			return nil, nil, fmt.Errorf("job %s: %w", id, err)
 		}
 		if statuses[id].Status != cnab.StatusSucceeded {
 			continue
@@ -120,20 +122,23 @@ func (p *Porter) savedJobStatuses(ctx context.Context, w storage.Workflow) (map[
 		ran, _ := saved.FindJob(id)
 		changed, err := p.jobChanged(ctx, ran, job)
 		if err != nil {
-			return nil, fmt.Errorf("job %s: %w", id, err)
+			return nil, nil, fmt.Errorf("job %s: %w", id, err)
 		}
 		if changed {
-			return nil, fmt.Errorf("job %s already succeeded and has since changed, run the change as a new workflow", id)
+			return nil, nil, fmt.Errorf("job %s already succeeded and has since changed, run the change as a new workflow", id)
 		}
+		succeeded[id] = ran
 	}
-	return statuses, nil
+	return statuses, succeeded, nil
 }
 
 // jobChanged determines if a job asks for something else than it did when it
 // was saved.
 func (p *Porter) jobChanged(ctx context.Context, saved storage.Job, job storage.Job) (bool, error) {
 	before, after := saved.Installation, job.Installation
-	if saved.Action != job.Action ||
+	if saved.Action != job.Action || saved.Alias != job.Alias || saved.SharingGroup != job.SharingGroup ||
+		!slices.Equal(slices.Sorted(slices.Values(saved.DependsOn)), slices.Sorted(slices.Values(job.DependsOn))) ||
+		!maps.Equal(before.Labels, after.Labels) ||
 		before.Namespace != after.Namespace || before.Name != after.Name || before.Bundle != after.Bundle ||
 		!slices.Equal(before.ParameterSets, after.ParameterSets) ||
 		!slices.Equal(before.CredentialSets, after.CredentialSets) {
@@ -212,11 +217,18 @@ func jobsInRunOrder(w storage.Workflow) []storage.Job {
 // literal values of sensitive parameters and of credentials are moved to the
 // secret store, and replaced with references to them. Wiring to the output
 // of another job is left as it is, it isn't resolved until the job runs.
-func (p *Porter) sanitizeWorkflow(ctx context.Context, w storage.Workflow) (storage.Workflow, error) {
+//
+// A job that has succeeded is kept as it was saved, which was made safe then.
+// Its bundle may no longer be available to do it again.
+func (p *Porter) sanitizeWorkflow(ctx context.Context, w storage.Workflow, succeeded map[string]storage.Job) (storage.Workflow, error) {
 	stages := make([]storage.Stage, len(w.Stages))
 	for i, stage := range w.Stages {
 		jobs := make(map[string]storage.Job, len(stage.Jobs))
 		for id, job := range stage.Jobs {
+			if saved, ok := succeeded[id]; ok {
+				jobs[id] = saved
+				continue
+			}
 			cleaned, err := p.sanitizeWorkflowJob(ctx, w.ID, job)
 			if err != nil {
 				return w, fmt.Errorf("could not remove sensitive values from job %s: %w", id, err)
