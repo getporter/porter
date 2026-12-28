@@ -35,7 +35,7 @@ func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 	}
 
 	// Only what was saved says what has run, not the caller's status
-	statuses, succeeded, err := p.savedJobs(ctx, w)
+	statuses, succeeded, err := p.reconcileSavedJobs(ctx, w)
 	if err != nil {
 		return span.Error(err)
 	}
@@ -94,11 +94,11 @@ func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 	return span.Error(p.saveWorkflow(ctx, &w))
 }
 
-// savedJobs returns the status of the workflow's jobs from earlier runs of the
+// reconcileSavedJobs returns the status of the workflow's jobs from earlier runs of the
 // workflow, brought up to date with the results of their runs, and the jobs
 // that succeeded as they were saved. A job that succeeded isn't run again, so
 // it is an error to have changed it since.
-func (p *Porter) savedJobs(ctx context.Context, w storage.Workflow) (map[string]storage.JobStatus, map[string]storage.Job, error) {
+func (p *Porter) reconcileSavedJobs(ctx context.Context, w storage.Workflow) (map[string]storage.JobStatus, map[string]storage.Job, error) {
 	statuses := make(map[string]storage.JobStatus)
 	succeeded := make(map[string]storage.Job)
 	saved, err := p.Workflows.GetWorkflow(ctx, w.Namespace, w.ID)
