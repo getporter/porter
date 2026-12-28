@@ -686,6 +686,25 @@ func TestGraphBuilder_StrictMode_DanglingWiringReferenceFails(t *testing.T) {
 	assert.False(t, wiringErr.RootOutput)
 }
 
+func TestGraphBuilder_StrictMode_LongFormSelfOutputSucceeds(t *testing.T) {
+	t.Parallel()
+
+	const dbRef = "localhost:5000/mysql:v1.0.0"
+
+	root := v2TestBundle("root", map[string]v2.Dependency{
+		"db": {Bundle: dbRef, Outputs: map[string]string{"connstr": "${bundle.dependencies.db.outputs.connstr}"}},
+	})
+
+	p := NewTestPorter(t)
+	defer p.Close()
+	p.TestRegistry.MockPullBundle = newMockPullBundle(map[string]cnab.ExtendedBundle{dbRef: leafTestBundle("mysql")})
+
+	graph, err := NewGraphBuilder(p.Porter, 10).WithStrictWiring().
+		BuildDependencyGraph(context.Background(), root, ExplainOpts{MaxDependencyDepth: 10})
+	require.NoError(t, err)
+	assert.Zero(t, countEdges(graph.Edges, EdgeKindWiring))
+}
+
 // TestGraphBuilder_StrictMode_SelfReferenceFails covers the same fixture as
 // TestGraphBuilder_SelfReferentialWiringIsAWarningNotACycle, but with strict
 // mode enabled.
@@ -1356,6 +1375,54 @@ func TestGraphBuilder_ExistingInstallation(t *testing.T) {
 		require.Len(t, deps, 1)
 		assert.False(t, deps[0].ResolutionFailed)
 		assert.Empty(t, deps[0].ResolvedInstallation)
+	})
+
+	t.Run("output consumed by a root parameter source is required", func(t *testing.T) {
+		t.Parallel()
+
+		root := v2TestBundle("root", map[string]v2.Dependency{
+			"db": {Bundle: dbRef, Sharing: shared},
+		})
+		var sources cnab.ParameterSources
+		sources.SetParameterFromDependencyOutput("tls-cert", "db", "cert")
+		root.Custom[cnab.ParameterSourcesExtensionKey] = sources
+
+		p := NewTestPorter(t)
+		defer p.Close()
+		p.TestInstallations.CreateInstallation(newCandidate("", nil)) // no "cert" output recorded
+		p.TestRegistry.MockPullBundle = newMockPullBundle(map[string]cnab.ExtendedBundle{dbRef: leafTestBundle("mysql")})
+
+		builder := NewGraphBuilder(p.Porter, 10)
+		graph, err := builder.BuildDependencyGraph(context.Background(), root, ExplainOpts{MaxDependencyDepth: 10})
+		require.NoError(t, err)
+
+		deps := graphToInspectableDependencies(graph, graph.Root, 0)
+		require.Len(t, deps, 1)
+		assert.Empty(t, deps[0].ResolvedInstallation)
+	})
+
+	t.Run("reuses when an output consumed by a root parameter source is present", func(t *testing.T) {
+		t.Parallel()
+
+		root := v2TestBundle("root", map[string]v2.Dependency{
+			"db": {Bundle: dbRef, Sharing: shared},
+		})
+		var sources cnab.ParameterSources
+		sources.SetParameterFromDependencyOutput("tls-cert", "db", "cert")
+		root.Custom[cnab.ParameterSourcesExtensionKey] = sources
+
+		p := NewTestPorter(t)
+		defer p.Close()
+		candidate := p.TestInstallations.CreateInstallation(newCandidate("", nil))
+		p.TestInstallations.CreateOutput(storage.Output{Namespace: candidate.Namespace, Installation: candidate.Name, Name: "cert", ResultID: "1"})
+
+		builder := NewGraphBuilder(p.Porter, 10)
+		graph, err := builder.BuildDependencyGraph(context.Background(), root, ExplainOpts{MaxDependencyDepth: 10})
+		require.NoError(t, err)
+
+		deps := graphToInspectableDependencies(graph, graph.Root, 0)
+		require.Len(t, deps, 1)
+		assert.Equal(t, "/db", deps[0].ResolvedInstallation)
 	})
 
 	t.Run("missing required output falls back to pull", func(t *testing.T) {

@@ -155,6 +155,15 @@ func (b *GraphBuilder) expandNode(
 		for _, ref := range wiringRefs {
 			refsByToAlias[ref.ToAlias] = append(refsByToAlias[ref.ToAlias], ref)
 		}
+
+		// Only used to determine required outputs, not to build edges.
+		paramRefs, err := extractParameterSourceRefs(bun)
+		if err != nil {
+			return fmt.Errorf("failed to read parameter sources: %w", err)
+		}
+		for _, ref := range paramRefs {
+			refsByToAlias[ref.ToAlias] = append(refsByToAlias[ref.ToAlias], ref)
+		}
 	}
 
 	// alias -> NodeKey, for resolving wiring refs (which are alias-scoped to
@@ -237,7 +246,7 @@ func (b *GraphBuilder) expandNode(
 		// node, so this remains a best-effort optimization on top of the
 		// existing pull path.
 		if hasDep && (dep.Interface == nil || b.porter.IsFeatureEnabled(experimental.FlagDependenciesV2)) {
-			required, err := b.composeRequiredInterface(ctx, lock.Alias, dep, refsByToAlias, opts)
+			required, err := b.composeRequiredInterface(ctx, lock.Alias, dep, refsByToAlias, bun.Definitions, nil, opts)
 			if err != nil && errors.Is(err, errInterfaceReferenceAndDocument) {
 				node.ResolutionFailed = true
 				node.ResolutionError = err.Error()
