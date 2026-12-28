@@ -7,10 +7,13 @@ import (
 	v2 "get.porter.sh/porter/pkg/cnab/extensions/dependencies/v2"
 )
 
-// wiringRef is a candidate wiring edge discovered while scanning one
-// dependency's Parameters/Credentials/Outputs maps, identified by alias
-// within a single Requires map. The builder resolves both aliases to
-// NodeKeys once it knows each dependency's resolved reference.
+// wiringRef is a use of a dependency's output, identified by alias within a
+// single Requires map. Refs from extractWiringRefs are candidate wiring edges,
+// found in another dependency's Parameters/Credentials/Outputs maps; the
+// builder resolves both aliases to NodeKeys once it knows each dependency's
+// resolved reference. Refs from extractParameterSourceRefs have an empty
+// FromAlias, because the bundle itself is the consumer, and never become
+// edges.
 type wiringRef struct {
 	FromAlias string
 	ToAlias   string
