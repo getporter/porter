@@ -717,6 +717,69 @@ func TestPorter_RunWorkflow(t *testing.T) {
 		assert.Equal(t, storage.JobStatus{Status: cnab.StatusSucceeded, RunID: runID, ResultID: "01RESULT", ResultIDs: []string{"01RESULT"}}, got.Status.Jobs["01MYSQL"])
 	})
 
+	t.Run("rejects a rerun that changes a job that succeeded", func(t *testing.T) {
+		db := workflowJob("01DB", "db")
+		w := workflowOf([]storage.Job{db}, []storage.Job{workflowJob("01APP", "app", "01DB")})
+		bundles := bundlesFor(t, w)
+		p, f := newWorkflowTestPorter(t, bundles)
+		f.failRefs["example.com/app:v1.0.0"] = errors.New("boom")
+		require.ErrorContains(t, p.RunWorkflow(ctx, w), "boom")
+		f.ran = nil
+		db.Installation.Bundle.Version = "v2.0.0"
+		w.Stages[0].Jobs["01DB"] = db
+
+		err := p.RunWorkflow(ctx, w)
+
+		require.ErrorContains(t, err, "job 01DB already succeeded and has since changed")
+		require.Empty(t, f.ran)
+		got, err := p.Workflows.GetWorkflow(ctx, w.Namespace, w.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "v1.0.0", got.Stages[0].Jobs["01DB"].Installation.Bundle.Version, "the saved workflow should not change")
+	})
+
+	// failedAfterSecrets runs a workflow where db succeeds, with a sensitive
+	// parameter and a credential written out, and app then fails.
+	failedAfterSecrets := func(t *testing.T) (storage.Workflow, *TestPorter, *fakeCNAB) {
+		db := workflowJob("01DB", "db")
+		db.Installation.Parameters.Parameters = secrets.StrategyList{valueOf("password", "hunter2")}
+		db.Credentials = secrets.StrategyList{valueOf("token", "abc123")}
+		w := workflowOf([]storage.Job{db}, []storage.Job{workflowJob("01APP", "app", "01DB")})
+		bundles := bundlesFor(t, w)
+		setJobBundle(t, bundles, db, declareCredentials(markParamSensitive(bundleWithStringParam("db", "password"), "password"), "token"))
+		p, f := newWorkflowTestPorter(t, bundles)
+		f.failRefs["example.com/app:v1.0.0"] = errors.New("boom")
+		require.ErrorContains(t, p.RunWorkflow(ctx, w), "boom")
+		f.ran, f.failRefs = nil, nil
+		return w, p, f
+	}
+
+	t.Run("reruns when the secrets of a job that succeeded are unchanged", func(t *testing.T) {
+		w, p, f := failedAfterSecrets(t)
+
+		require.NoError(t, p.RunWorkflow(ctx, w))
+
+		require.Len(t, f.ran, 1)
+	})
+
+	for name, change := range map[string]func(*storage.Job){
+		"sensitive parameter": func(j *storage.Job) {
+			j.Installation.Parameters.Parameters = secrets.StrategyList{valueOf("password", "changed")}
+		},
+		"credential": func(j *storage.Job) { j.Credentials = secrets.StrategyList{valueOf("token", "changed")} },
+	} {
+		t.Run("rejects a rerun that changes the "+name+" of a job that succeeded", func(t *testing.T) {
+			w, p, f := failedAfterSecrets(t)
+			db := w.Stages[0].Jobs["01DB"]
+			change(&db)
+			w.Stages[0].Jobs["01DB"] = db
+
+			err := p.RunWorkflow(ctx, w)
+
+			require.ErrorContains(t, err, "job 01DB already succeeded and has since changed")
+			require.Empty(t, f.ran)
+		})
+	}
+
 	t.Run("records the result of each job's run", func(t *testing.T) {
 		w := workflowOf([]storage.Job{workflowJob("01MYSQL", "mysql")})
 		p, f := newWorkflowTestPorter(t, bundlesFor(t, w))
