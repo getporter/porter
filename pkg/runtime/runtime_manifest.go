@@ -696,7 +696,12 @@ func (m *RuntimeManifest) unpackStateBag(ctx context.Context) error {
 
 	unpackStateFile := func(tr *tar.Reader, header *tar.Header) error {
 		name := strings.TrimPrefix(header.Name, "porter-state/")
-		dest := stateFiles[name]
+		dest, ok := stateFiles[name]
+		if !ok {
+			// The variable was saved by another version of the bundle that no longer declares it
+			log.Debugf("  - skipping %s because the bundle does not declare it", name)
+			return nil
+		}
 		log.Debugf("  - %s -> %s", name, dest)
 
 		// Ensure parent directory exists before creating the file
@@ -706,7 +711,7 @@ func (m *RuntimeManifest) unpackStateBag(ctx context.Context) error {
 		}
 
 		// Create the file using the file system abstraction instead of os.OpenFile
-		f, err := m.config.FileSystem.OpenFile(dest, os.O_CREATE|os.O_RDWR, os.FileMode(header.Mode))
+		f, err := m.config.FileSystem.OpenFile(dest, os.O_CREATE|os.O_RDWR|os.O_TRUNC, os.FileMode(header.Mode))
 		if err != nil {
 			return log.Error(fmt.Errorf("error creating state file %s: %w", dest, err))
 		}
@@ -742,7 +747,9 @@ func (m *RuntimeManifest) unpackStateBag(ctx context.Context) error {
 			if err == io.EOF {
 				break
 			}
-		} else if header.Typeflag != tar.TypeReg {
+			return log.Error(fmt.Errorf("error reading the statefile: %w", err))
+		}
+		if header.Typeflag != tar.TypeReg {
 			continue
 		}
 
