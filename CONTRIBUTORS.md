@@ -113,3 +113,5 @@ and we will add you. **All** contributors belong here. 💯
 - [lei_lei](https://github.com/leilei3167)
 - [Ali Husain](https://github.com/gallowforge)
 - [Akash Singh](https://github.com/a-kash-singh)
+- [Lazorisnotgood](https://github.com/Lazorisnotgood)
+- [Asish Kumar](https://github.com/officialasishkumar)

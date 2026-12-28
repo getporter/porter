@@ -782,12 +782,9 @@ func (p *Porter) resolveParameterSources(ctx context.Context, bun cnab.ExtendedB
 				return nil, span.Error(fmt.Errorf("could not set parameter %s from output %s of %s: %w", parameterName, outputName, installation, err))
 			}
 
-			if output.Key != "" {
-				resolved, err := p.Sanitizer.RestoreOutput(ctx, output)
-				if err != nil {
-					return nil, span.Error(fmt.Errorf("could not resolve %s's output %s: %w", installation, outputName, err))
-				}
-				output = resolved
+			output, err = p.restoreOutputValue(ctx, output)
+			if err != nil {
+				return nil, span.Error(fmt.Errorf("could not resolve %s's output %s: %w", installation, outputName, err))
 			}
 
 			param, ok := bun.Parameters[parameterName]
