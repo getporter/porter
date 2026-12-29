@@ -12,6 +12,7 @@ import (
 	"get.porter.sh/porter/pkg/config"
 	"get.porter.sh/porter/pkg/secrets"
 	"get.porter.sh/porter/pkg/storage"
+	"github.com/cnabio/cnab-go/bundle"
 )
 
 // vetWorkflow confirms before anything runs that every job has what it needs,
@@ -418,6 +419,7 @@ func (p *Porter) checkJobParameters(ctx context.Context, w storage.Workflow, job
 	var problems []error
 	// Each set is checked on its own, so that one that fails doesn't hide what
 	// the others supply
+	values := secrets.Set{}
 	fromSets := make(map[string]struct{})
 	for _, setName := range job.Installation.ParameterSets {
 		set, err := p.Parameters.GetParameterSetWithFallback(ctx, job.Installation.Namespace, setName)
@@ -427,7 +429,9 @@ func (p *Porter) checkJobParameters(ctx context.Context, w storage.Workflow, job
 					fromSets[m.Name] = struct{}{}
 				}
 			}
-			_, err = p.loadParameterSets(ctx, def, job.Installation.Namespace, []string{setName}, overrides)
+			var resolved secrets.Set
+			resolved, err = p.loadParameterSets(ctx, def, job.Installation.Namespace, []string{setName}, overrides)
+			maps.Copy(values, resolved)
 		}
 		if err != nil {
 			problems = append(problems, fmt.Errorf("job %s parameter sets %s: %w", job.ID, setName, err))
@@ -435,8 +439,10 @@ func (p *Porter) checkJobParameters(ctx context.Context, w storage.Workflow, job
 	}
 
 	own := storage.NewParameterSet("", "", plannedSources(w, overrides)...)
-	if _, err := p.Parameters.ResolveAll(ctx, own, own.Keys()); err != nil {
+	if resolved, err := p.Parameters.ResolveAll(ctx, own, own.Keys()); err != nil {
 		problems = append(problems, fmt.Errorf("job %s parameters: %w", job.ID, err))
+	} else {
+		maps.Copy(values, resolved)
 	}
 
 	var sources cnab.ParameterSources
@@ -456,6 +462,11 @@ func (p *Porter) checkJobParameters(ctx context.Context, w storage.Workflow, job
 	}
 	for _, name := range slices.Sorted(maps.Keys(def.Parameters)) {
 		param := def.Parameters[name]
+		if raw, known := values[name]; known && param.AppliesTo(job.Action) {
+			if err := p.checkParameterValue(ctx, job, def, name, raw); err != nil {
+				problems = append(problems, err)
+			}
+		}
 		if overrides.Contains(name) {
 			continue
 		}
@@ -480,6 +491,21 @@ func (p *Porter) checkJobParameters(ctx context.Context, w storage.Workflow, job
 		problems = append(problems, fmt.Errorf("job %s requires parameter %s, which is not supplied", job.ID, name))
 	}
 	return errors.Join(problems...)
+}
+
+// checkParameterValue uses the run's conversion and schema checks on just
+// this value. Other required parameters may depend on jobs that haven't run.
+func (p *Porter) checkParameterValue(ctx context.Context, job storage.Job, def cnab.ExtendedBundle, name, raw string) error {
+	param := def.Parameters[name]
+	def.Parameters = map[string]bundle.Parameter{name: param}
+	def.Custom = maps.Clone(def.Custom)
+	delete(def.Custom, cnab.ParameterSourcesExtensionKey)
+	_, err := p.finalizeParameters(ctx, job.Installation, def, job.Action, secrets.Set{name: raw})
+	if err != nil {
+		// Conversion and schema errors can include the resolved secret.
+		return fmt.Errorf("job %s parameter %s: value does not match the bundle definition %s", job.ID, name, param.Definition)
+	}
+	return nil
 }
 
 // parameterSourceAvailable determines if one of a parameter's sources will
