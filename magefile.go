@@ -50,7 +50,7 @@ import (
 
 const (
 	PKG       = "get.porter.sh/porter"
-	GoVersion = ">=1.17"
+	GoVersion = ">=1.26.12"
 )
 
 var must = shx.CommandBuilder{StopOnError: true}
