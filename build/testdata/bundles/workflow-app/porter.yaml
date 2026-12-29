@@ -1,0 +1,35 @@
+schemaVersion: 1.1.0
+name: workflow-app
+version: 0.1.0
+registry: "localhost:5000"
+
+mixins:
+  - exec
+
+dependencies:
+  requires:
+    - name: db
+      bundle:
+        reference: localhost:5000/workflow-producer:v0.1.0
+      sharing:
+        mode: true
+        group:
+          name: workflow
+
+install:
+  - exec:
+      command: echo
+      arguments:
+        - "installed workflow-app"
+
+upgrade:
+  - exec:
+      command: echo
+      arguments:
+        - "upgraded workflow-app"
+
+uninstall:
+  - exec:
+      command: echo
+      arguments:
+        - "uninstalled workflow-app"
