@@ -218,13 +218,17 @@ func (b *GraphBuilder) expandNode(
 		// A node already present means either a shareable dependency fully
 		// expanded elsewhere (a diamond) or a cycle back to an ancestor
 		// still being expanded (childKey resolved to that ancestor's key,
-		// above) -- either way, don't re-pull or re-recurse.
-		if _, ok := g.Nodes[childKey]; ok {
+		// above) -- either way, don't re-pull or re-recurse. The exception
+		// is a node satisfied by an installation, which must be checked
+		// again because this consumer may need outputs that it lacks.
+		node, exists := g.Nodes[childKey]
+		if exists && node.ResolvedInstallation == nil {
 			continue
 		}
-
-		node := &Node{Key: childKey, Depth: depth}
-		g.Nodes[childKey] = node
+		if !exists {
+			node = &Node{Key: childKey, Depth: depth}
+			g.Nodes[childKey] = node
+		}
 
 		// Prefer reusing an already-installed installation over pulling a
 		// new instance of the dependency's bundle. A declared bundle
@@ -250,10 +254,17 @@ func (b *GraphBuilder) expandNode(
 			if err != nil && errors.Is(err, errInterfaceReferenceAndDocument) {
 				node.ResolutionFailed = true
 				node.ResolutionError = err.Error()
+				node.ResolvedInstallation = nil
 				continue
 			}
 			if err == nil {
-				if inst, err := findExistingInstallation(ctx, b.porter, opts.Namespace, lock, cnab.SortedKeys(required.Outputs)); err == nil && inst != nil {
+				if node.requiredOutputs == nil {
+					node.requiredOutputs = make(map[string]bool)
+				}
+				for name := range required.Outputs {
+					node.requiredOutputs[name] = true
+				}
+				if inst, err := findExistingInstallation(ctx, b.porter, opts.Namespace, lock, cnab.SortedKeys(node.requiredOutputs)); err == nil && inst != nil {
 					node.ResolvedInstallation = inst
 					if shareable {
 						g.sharedByContent[ck] = childKey
@@ -262,6 +273,9 @@ func (b *GraphBuilder) expandNode(
 				}
 			}
 		}
+
+		// No installation satisfies every consumer seen so far
+		node.ResolvedInstallation = nil
 
 		childRef, err := b.pullDependencyBundleReference(ctx, lock.Reference, opts)
 		if err != nil {
