@@ -10,6 +10,7 @@ import (
 	cnabtooci "get.porter.sh/porter/pkg/cnab/cnab-to-oci"
 	v2 "get.porter.sh/porter/pkg/cnab/extensions/dependencies/v2"
 	"get.porter.sh/porter/pkg/experimental"
+	"get.porter.sh/porter/pkg/storage"
 )
 
 // defaultMaxDependencyDepth is the traversal depth bound used when building
@@ -21,9 +22,10 @@ const defaultMaxDependencyDepth = 10
 
 // GraphBuilder resolves the full, transitive dependency graph for a bundle.
 type GraphBuilder struct {
-	porter   *Porter
-	maxDepth int
-	strict   bool
+	porter     *Porter
+	maxDepth   int
+	strict     bool
+	rootAction string
 }
 
 // NewGraphBuilder creates a new GraphBuilder.
@@ -41,6 +43,30 @@ func NewGraphBuilder(porter *Porter, maxDepth int) *GraphBuilder {
 func (b *GraphBuilder) WithStrictWiring() *GraphBuilder {
 	b.strict = true
 	return b
+}
+
+// WithRootAction states the action that the graph is being built to plan. When
+// it installs or upgrades, an existing installation is only reused when it
+// successfully runs a version that the dependency accepts.
+func (b *GraphBuilder) WithRootAction(action string) *GraphBuilder {
+	b.rootAction = action
+	return b
+}
+
+// criteriaFor returns how to decide whether an installation runs a bundle that
+// every consumer of a dependency accepts, given their version constraints.
+func (b *GraphBuilder) criteriaFor(constraints []string) bundleCriteria {
+	if !changesDependencyVersions(b.rootAction) {
+		return candidateMatchesBundle
+	}
+	return func(candidate storage.Installation, ref cnab.OCIReference) bool {
+		for _, constraint := range constraints {
+			if !runsDependency(candidate, ref, constraint) {
+				return false
+			}
+		}
+		return true
+	}
 }
 
 // BuildDependencyGraph resolves bun's full dependency graph: recursively
@@ -249,6 +275,9 @@ func (b *GraphBuilder) expandNode(
 		// is treated the same as "no match found" rather than aborting the
 		// node, so this remains a best-effort optimization on top of the
 		// existing pull path.
+		if hasDep {
+			node.versionConstraints = append(node.versionConstraints, dep.Version)
+		}
 		if hasDep && (dep.Interface == nil || b.porter.IsFeatureEnabled(experimental.FlagDependenciesV2)) {
 			required, err := b.composeRequiredInterface(ctx, lock.Alias, dep, refsByToAlias, bun.Definitions, nil, opts)
 			if err != nil && errors.Is(err, errInterfaceReferenceAndDocument) {
@@ -257,6 +286,7 @@ func (b *GraphBuilder) expandNode(
 				node.ResolvedInstallation = nil
 				continue
 			}
+			node.RequirementError = err
 			if err == nil {
 				if node.requiredOutputs == nil {
 					node.requiredOutputs = make(map[string]bool)
@@ -264,7 +294,7 @@ func (b *GraphBuilder) expandNode(
 				for name := range required.Outputs {
 					node.requiredOutputs[name] = true
 				}
-				if inst, err := findExistingInstallation(ctx, b.porter, opts.Namespace, lock, cnab.SortedKeys(node.requiredOutputs)); err == nil && inst != nil {
+				if inst, err := findExistingInstallation(ctx, b.porter, opts.Namespace, lock, b.criteriaFor(node.versionConstraints), cnab.SortedKeys(node.requiredOutputs)); err == nil && inst != nil {
 					node.ResolvedInstallation = inst
 					if shareable {
 						g.sharedByContent[ck] = childKey

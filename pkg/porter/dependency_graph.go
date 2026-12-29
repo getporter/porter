@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -150,14 +151,44 @@ type Node struct {
 
 	// ResolvedInstallation is set when this node was satisfied by reusing an
 	// existing installation (see dependency_installation_resolver.go)
-	// instead of pulling and resolving the dependency's bundle. When set,
-	// Bundle is the zero value and this node's own dependencies are not
-	// expanded, since the installation is already deployed.
+	// instead of pulling and resolving the dependency's bundle. When set by
+	// GraphBuilder, Bundle is the zero value and this node's own dependencies
+	// are not expanded, since the installation is already deployed.
+	// matchDependencyInstallations also sets it, on a node that was expanded,
+	// when a dependency that isn't shared is up to date.
 	ResolvedInstallation *storage.Installation
 
 	// requiredOutputs accumulates the outputs that the consumers of this node
 	// need from a reused installation.
 	requiredOutputs map[string]bool
+
+	// ChangedInstallation is the saved installation that this node's job
+	// changes: it is upgraded, or installed again after a failed install. Set
+	// by matchDependencyInstallations.
+	ChangedInstallation *storage.Installation
+
+	// InstallationName is the name that the node's installation gets when it
+	// doesn't have one yet. Defaults to the alias. Set by
+	// matchDependencyInstallations.
+	InstallationName string
+
+	// versionConstraints accumulates the version ranges that the consumers of
+	// this node require of an existing installation. An empty one means that the
+	// consumer declared none.
+	versionConstraints []string
+
+	// RequirementError is set when what an existing installation must have
+	// couldn't be determined.
+	RequirementError error
+}
+
+// versionConstraint is the version range of a node that has a single consumer,
+// such as a dependency that isn't shared.
+func (n *Node) versionConstraint() string {
+	if len(n.versionConstraints) == 0 {
+		return ""
+	}
+	return n.versionConstraints[0]
 }
 
 // Graph is the resolved dependency graph for a bundle: every transitively
@@ -214,6 +245,36 @@ func (g *Graph) addEdge(e Edge) {
 	g.Edges = append(g.Edges, e)
 	g.edgesFrom[e.From] = append(g.edgesFrom[e.From], e)
 	g.edgesTo[e.To] = append(g.edgesTo[e.To], e)
+}
+
+// removeDependencies removes what key requires, along with the nodes that
+// nothing else requires and theirs.
+func (g *Graph) removeDependencies(key NodeKey) {
+	removed := g.EdgesFrom(key)
+	g.setEdges(slices.DeleteFunc(slices.Clone(g.Edges), func(e Edge) bool {
+		return e.From == key && e.Kind == EdgeKindRequires
+	}))
+
+	for _, edge := range removed {
+		if edge.Kind != EdgeKindRequires || slices.ContainsFunc(g.EdgesTo(edge.To), func(e Edge) bool { return e.Kind == EdgeKindRequires }) {
+			continue
+		}
+		g.removeDependencies(edge.To)
+		delete(g.Nodes, edge.To)
+		g.setEdges(slices.DeleteFunc(slices.Clone(g.Edges), func(e Edge) bool {
+			return e.From == edge.To || e.To == edge.To
+		}))
+	}
+}
+
+// setEdges replaces the edges of the graph.
+func (g *Graph) setEdges(edges []Edge) {
+	g.Edges = nil
+	g.edgesFrom = make(map[NodeKey][]Edge)
+	g.edgesTo = make(map[NodeKey][]Edge)
+	for _, e := range edges {
+		g.addEdge(e)
+	}
 }
 
 // EdgesFrom returns every edge originating at the given node.
