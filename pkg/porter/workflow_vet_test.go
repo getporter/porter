@@ -111,6 +111,38 @@ func dbAndApp(t *testing.T, app storage.Job) (storage.Workflow, map[string]cnab.
 func TestPorter_RunWorkflow_Vetting(t *testing.T) {
 	ctx := context.Background()
 
+	t.Run("rejects a parameter set value that cannot be converted before running any job", func(t *testing.T) {
+		app := workflowJob("01APP", "app", "01DB")
+		app.Installation.ParameterSets = []string{"app-params"}
+		w, bundles := dbAndApp(t, app)
+		bun := bundleWithStringParam("app", "port")
+		bun.Definitions["string"].Type = "integer"
+		setJobBundle(t, bundles, app, bun)
+		p, f := newWorkflowTestPorter(t, bundles)
+		initStorage(p)
+		require.NoError(t, p.Parameters.InsertParameterSet(ctx, storage.NewParameterSet("dev", "app-params", valueOf("port", "abc"))))
+
+		err := p.RunWorkflow(ctx, w)
+
+		requireRejected(t, p, f, w, err, "job 01APP parameter port")
+		assert.NotContains(t, err.Error(), "abc")
+	})
+
+	t.Run("checks a job value against its schema", func(t *testing.T) {
+		app := workflowJob("01APP", "app", "01DB")
+		app.Installation.Parameters.Parameters = secrets.StrategyList{valueOf("color", "red")}
+		w, bundles := dbAndApp(t, app)
+		bun := bundleWithStringParam("app", "color")
+		bun.Definitions["string"].Enum = []interface{}{"blue"}
+		setJobBundle(t, bundles, app, bun)
+		p, f := newWorkflowTestPorter(t, bundles)
+
+		err := p.RunWorkflow(ctx, w)
+
+		requireRejected(t, p, f, w, err, "job 01APP parameter color")
+		assert.NotContains(t, err.Error(), "red")
+	})
+
 	t.Run("rejects a bundle that requires an unsupported extension", func(t *testing.T) {
 		app := workflowJob("01APP", "app", "01DB")
 		w, bundles := dbAndApp(t, app)
