@@ -135,6 +135,8 @@ func EnsureMongoIsRunning(ctx context.Context, c *portercontext.Context, contain
 			// The image sets rseq=0, which makes tcmalloc conflict with the kernel, 1 lets glibc own rseq.
 			// Remove once mongod no longer blocks on the kernel, https://jira.mongodb.org/browse/SERVER-125742 and SERVER-136848
 			"-e", "GLIBC_TUNABLES=glibc.pthread.rseq=1",
+			// Docker's default of 1024 is too low, mongod panics when it runs out (exit 139).
+			"--ulimit", "nofile=64000:64000",
 			"--health-cmd", "echo 'db.runCommand(\"ping\").ok' | mongosh localhost:27017/admin --quiet",
 			"--health-interval", "30s",
 			"--health-retries", "3",
