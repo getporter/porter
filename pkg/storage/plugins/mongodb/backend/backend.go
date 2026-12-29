@@ -407,10 +407,18 @@ func (b *Backend) FindInstallationsReferencing(ctx context.Context, req *protov4
 }
 
 func (b *Backend) FindDependencyCandidates(ctx context.Context, req *protov4.FindDependencyCandidatesRequest) (*protov4.ListResponse, error) {
+	// porter install doesn't record the tracked bundle of a dependency, so fall
+	// back to the reference of the bundle that last ran
+	ranRepository := bson.M{"$regex": "^" + regexp.QuoteMeta(req.Repository) + "[:@]"}
 	filter := bson.M{
-		"uninstalled":       bson.M{"$ne": true},
-		"bundle.repository": req.Repository,
-		"$or":               []bson.M{{"namespace": ""}, {"namespace": req.Namespace}},
+		"uninstalled": bson.M{"$ne": true},
+		"$and": []bson.M{
+			{"$or": []bson.M{{"namespace": ""}, {"namespace": req.Namespace}}},
+			{"$or": []bson.M{
+				{"bundle.repository": req.Repository},
+				{"bundle.repository": bson.M{"$in": []any{"", nil}}, "status.bundleReference": ranRepository},
+			}},
+		},
 	}
 	if req.Digest != "" {
 		filter["status.bundleDigest"] = req.Digest
