@@ -115,3 +115,4 @@ and we will add you. **All** contributors belong here. 💯
 - [Akash Singh](https://github.com/a-kash-singh)
 - [Lazorisnotgood](https://github.com/Lazorisnotgood)
 - [Asish Kumar](https://github.com/officialasishkumar)
+- [Ayush Singh](https://github.com/Ayushsingh0002)
