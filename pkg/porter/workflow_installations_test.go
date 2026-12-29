@@ -3,7 +3,10 @@ package porter
 import (
 	"testing"
 
+	"get.porter.sh/porter/pkg/cnab"
+	"get.porter.sh/porter/pkg/secrets"
 	"get.porter.sh/porter/pkg/storage"
+	"github.com/cnabio/cnab-go/bundle"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -35,6 +38,30 @@ func TestBuildJobInstallations_NewDependency(t *testing.T) {
 
 	rootInst := installations[tg.g.Root]
 	assert.Equal(t, root.ID, rootInst.ID)
+}
+
+// A newer version of a bundle can drop a parameter that the installation saved.
+func TestBuildJobInstallations_LeavesOutUndeclaredRootParameters(t *testing.T) {
+	t.Parallel()
+
+	tg := newTestGraph()
+	tg.g.Nodes[tg.g.Root].Bundle = cnab.ExtendedBundle{Bundle: bundle.Bundle{
+		Parameters: map[string]bundle.Parameter{"size": {}},
+	}}
+	root := storage.NewInstallation("dev", "myapp")
+	root.Parameters.Parameters = secrets.StrategyList{
+		storage.ValueStrategy("color", "red"),
+		storage.ValueStrategy("size", "large"),
+	}
+
+	order, err := tg.g.TopologicalOrder()
+	require.NoError(t, err)
+
+	installations, err := buildJobInstallations(tg.g, order, "dev", root)
+	require.NoError(t, err)
+
+	assert.Equal(t, secrets.StrategyList{storage.ValueStrategy("size", "large")}, installations[tg.g.Root].Parameters.Parameters)
+	assert.Len(t, root.Parameters.Parameters, 2, "the installation passed in must not be changed")
 }
 
 func TestBuildJobInstallations_DiamondRecordsBothReferences(t *testing.T) {

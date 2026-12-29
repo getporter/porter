@@ -2,6 +2,7 @@ package porter
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -932,7 +933,7 @@ func TestPorter_RunWorkflow_Vetting(t *testing.T) {
 		requireStoppedBeforeCache(t, p, f, w, err, "secret store is down")
 	})
 
-	t.Run("ignores the job statuses of an earlier run of the workflow", func(t *testing.T) {
+	t.Run("ignores job statuses that were not saved", func(t *testing.T) {
 		db := workflowJob("01DB", "db")
 		app := workflowJob("01APP", "app", "01DB")
 		app.Installation.Parameters.Parameters = secrets.StrategyList{wiredToOutput("conn", "01DB", "connstr")}
@@ -1086,6 +1087,36 @@ func TestPorter_RunWorkflow_Vetting(t *testing.T) {
 		require.NoError(t, p.RunWorkflow(ctx, w))
 
 		require.Len(t, f.ran, 2)
+	})
+
+	t.Run("reruns an upgrade that removed a parameter that a finished job added", func(t *testing.T) {
+		first := workflowJob("01INSTALL", "app")
+		second := workflowJob("01UPGRADE", "app", "01INSTALL")
+		second.Action = cnab.ActionUpgrade
+		first.Installation.Parameters.Parameters = secrets.StrategyList{valueOf("color", "red")}
+		// The plan has the installation as the first job leaves it
+		second.Installation = first.Installation
+		second.Installation.Bundle.Version = "v2.0.0"
+		now := time.Now()
+		second.Installation.Status.Installed = &now
+		w := workflowOf([]storage.Job{first}, []storage.Job{second})
+		bundles := bundlesFor(t, w)
+		setJobBundle(t, bundles, first, bundleWithStringParam("app", "color"))
+		p, f := newWorkflowTestPorter(t, bundles)
+		f.onRun = func(args cnabprovider.ActionArguments) error {
+			if args.Run.Action == cnab.ActionUpgrade {
+				return errors.New("boom")
+			}
+			recordSuccess(t, p, args)
+			return nil
+		}
+		require.ErrorContains(t, p.RunWorkflow(ctx, w), "boom")
+		f.ran, f.onRun = nil, nil
+
+		require.NoError(t, p.RunWorkflow(ctx, w))
+
+		require.Len(t, f.ran, 1)
+		assert.Equal(t, cnab.ActionUpgrade, f.ran[0].Run.Action)
 	})
 
 	t.Run("accepts an upgrade that drops a parameter that an earlier job adds to the installation", func(t *testing.T) {
