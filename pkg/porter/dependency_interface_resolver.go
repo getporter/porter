@@ -3,11 +3,14 @@ package porter
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
+	"reflect"
 
 	"get.porter.sh/porter/pkg/cnab"
 	v2 "get.porter.sh/porter/pkg/cnab/extensions/dependencies/v2"
 	"github.com/cnabio/cnab-go/bundle"
+	"github.com/cnabio/cnab-go/bundle/definition"
 )
 
 // errInterfaceReferenceAndDocument is returned by composeRequiredInterface
@@ -20,18 +23,38 @@ import (
 var errInterfaceReferenceAndDocument = errors.New("dependency interface declares both a reference and a document; only one may be set")
 
 // composeRequiredInterface computes the full InterfaceRequirement for a v2
-// dependency: the union of outputs the parent bundle actually uses from it
-// (requiredOutputNames) and whatever interface.Reference or
-// interface.Document adds on top, per PEP003's bundle interface
-// composition (https://github.com/getporter/proposals/blob/main/pep/003-advanced-dependencies.md#bundle-interfaces).
+// dependency: the base interface inferred from how the parent bundle uses it
+// (outputs it consumes, plus the parameters and credentials it maps), with
+// whatever interface.Reference or interface.Document declares merged on top,
+// per PEP003's bundle interface composition
+// (https://github.com/getporter/proposals/blob/main/pep/003-advanced-dependencies.md#bundle-interfaces).
+// Unlike PEP003, mapped parameters and credentials are part of the base.
+//
+// parentDefs are the parent bundle's definitions, which interface.Document
+// refers to. defaultBun, when not nil, is the dependency's default bundle and
+// types the base outputs and parameters. Resolution doesn't pass it yet:
+// matching is name-only until #2686.
 //
 // Callers must check experimental.FlagDependenciesV2 before invoking this
 // for a dependency with a non-nil Interface -- this function does not
 // re-check it, matching the codebase's existing convention of gating
 // experimental behavior at the call site (see dependency_graph_builder.go).
-func (b *GraphBuilder) composeRequiredInterface(ctx context.Context, alias string, dep v2.Dependency, refsByToAlias map[string][]wiringRef, opts ExplainOpts) (cnab.InterfaceRequirement, error) {
+func (b *GraphBuilder) composeRequiredInterface(
+	ctx context.Context,
+	alias string,
+	dep v2.Dependency,
+	refsByToAlias map[string][]wiringRef,
+	parentDefs definition.Definitions,
+	defaultBun *cnab.ExtendedBundle,
+	opts ExplainOpts,
+) (cnab.InterfaceRequirement, error) {
 	required := cnab.InterfaceRequirement{
-		Outputs: zeroOutputs(requiredOutputNames(alias, dep, refsByToAlias)),
+		Outputs:     zeroEntries[bundle.Output](requiredOutputNames(alias, dep, refsByToAlias)),
+		Parameters:  zeroEntries[bundle.Parameter](cnab.SortedKeys(dep.Parameters)),
+		Credentials: zeroEntries[bundle.Credential](cnab.SortedKeys(dep.Credentials)),
+	}
+	if defaultBun != nil {
+		typeBaseInterface(&required, *defaultBun)
 	}
 
 	if dep.Interface == nil {
@@ -50,24 +73,15 @@ func (b *GraphBuilder) composeRequiredInterface(ctx context.Context, alias strin
 		if err != nil {
 			return cnab.InterfaceRequirement{}, err
 		}
-		candidate := cnab.NewInterfaceCandidateFromBundle(referenceBun)
-		required.Outputs = mergeDefinitions(required.Outputs, candidate.Outputs)
-		required.Parameters = mergeDefinitions(required.Parameters, candidate.Parameters)
-		required.Credentials = mergeDefinitions(required.Credentials, candidate.Credentials)
-		required.Definitions = mergeDefinitions(required.Definitions, candidate.Definitions)
+		mergeDeclaredInterface(&required, cnab.NewInterfaceCandidateFromBundle(referenceBun))
 
 	case hasDocument:
-		// The document's own outputs/parameters/credentials already carry
-		// real bundle.Output/Parameter/Credential definitions -- merge them
-		// directly instead of reducing to names. Definitions is left as-is
-		// (nil unless a reference also contributed one): a
-		// DependencyInterfaceDocument has no Definitions map of its own, and
-		// resolving its Definition name references would require the parent
-		// bundle's own Definitions map, which isn't threaded through here
-		// (see #2685 follow-up).
-		required.Outputs = mergeDefinitions(required.Outputs, dep.Interface.Document.Outputs)
-		required.Parameters = mergeDefinitions(required.Parameters, dep.Interface.Document.Parameters)
-		required.Credentials = mergeDefinitions(required.Credentials, dep.Interface.Document.Credentials)
+		mergeDeclaredInterface(&required, cnab.InterfaceCandidate{
+			Outputs:     dep.Interface.Document.Outputs,
+			Parameters:  dep.Interface.Document.Parameters,
+			Credentials: dep.Interface.Document.Credentials,
+			Definitions: parentDefs,
+		})
 	}
 
 	// ID-only (neither Reference nor Document set): nothing structural to
@@ -78,21 +92,86 @@ func (b *GraphBuilder) composeRequiredInterface(ctx context.Context, alias strin
 	return required, nil
 }
 
-// zeroOutputs wraps names (the base interface, inferred from wiring/usage)
-// as zero-value bundle.Output entries -- there is no schema to attach on the
-// base side, only the fact that an output with this name must exist. Returns
-// nil, not an empty map, when names is empty, so composing with no declared
-// interface still produces the exact same value as before this type widened.
-func zeroOutputs(names []string) map[string]bundle.Output {
+// zeroEntries wraps names as zero-value entries: only the fact that each name
+// must exist is known. Returns nil, not an empty map, when names is empty.
+func zeroEntries[T any](names []string) map[string]T {
 	if len(names) == 0 {
 		return nil
 	}
 
-	m := make(map[string]bundle.Output, len(names))
+	m := make(map[string]T, len(names))
 	for _, name := range names {
-		m[name] = bundle.Output{}
+		var zero T
+		m[name] = zero
 	}
 	return m
+}
+
+// typeBaseInterface gives each base output and parameter the type that the
+// default bundle declares for it. Names that the bundle doesn't define stay
+// untyped, and CNAB credentials have no type.
+func typeBaseInterface(required *cnab.InterfaceRequirement, bun cnab.ExtendedBundle) {
+	for _, name := range cnab.SortedKeys(required.Outputs) {
+		if o, ok := bun.Outputs[name]; ok {
+			required.Outputs[name] = bundle.Output{Definition: importDefinition(required, bun.Definitions, o.Definition)}
+		}
+	}
+	for _, name := range cnab.SortedKeys(required.Parameters) {
+		if p, ok := bun.Parameters[name]; ok {
+			required.Parameters[name] = bundle.Parameter{Definition: importDefinition(required, bun.Definitions, p.Definition)}
+		}
+	}
+}
+
+// mergeDeclaredInterface merges a declared interface on top of required,
+// importing the definitions that its entries refer to. declared isn't modified.
+func mergeDeclaredInterface(required *cnab.InterfaceRequirement, declared cnab.InterfaceCandidate) {
+	outputs := maps.Clone(declared.Outputs)
+	for _, name := range cnab.SortedKeys(outputs) {
+		o := outputs[name]
+		o.Definition = importDefinition(required, declared.Definitions, o.Definition)
+		outputs[name] = o
+	}
+
+	parameters := maps.Clone(declared.Parameters)
+	for _, name := range cnab.SortedKeys(parameters) {
+		p := parameters[name]
+		p.Definition = importDefinition(required, declared.Definitions, p.Definition)
+		parameters[name] = p
+	}
+
+	required.Outputs = mergeDefinitions(required.Outputs, outputs)
+	required.Parameters = mergeDefinitions(required.Parameters, parameters)
+	required.Credentials = mergeDefinitions(required.Credentials, declared.Credentials)
+}
+
+// importDefinition copies the schema called name from source into required,
+// and returns the name it is stored under, which gets a suffix when required
+// already has a different schema called name. A name that source doesn't
+// define is returned as is, unless it would point at another schema.
+func importDefinition(required *cnab.InterfaceRequirement, source definition.Definitions, name string) string {
+	schema, ok := source[name]
+	if !ok {
+		if _, taken := required.Definitions[name]; taken {
+			return ""
+		}
+		return name
+	}
+
+	stored := name
+	for i := 2; ; i++ {
+		existing, taken := required.Definitions[stored]
+		if !taken || reflect.DeepEqual(existing, schema) {
+			break
+		}
+		stored = fmt.Sprintf("%s-%d", name, i)
+	}
+
+	if required.Definitions == nil {
+		required.Definitions = definition.Definitions{}
+	}
+	required.Definitions[stored] = schema
+	return stored
 }
 
 // mergeDefinitions merges overlay on top of base: overlay's definitions win

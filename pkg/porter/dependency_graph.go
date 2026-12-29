@@ -154,6 +154,10 @@ type Node struct {
 	// Bundle is the zero value and this node's own dependencies are not
 	// expanded, since the installation is already deployed.
 	ResolvedInstallation *storage.Installation
+
+	// requiredOutputs accumulates the outputs that the consumers of this node
+	// need from a reused installation.
+	requiredOutputs map[string]bool
 }
 
 // Graph is the resolved dependency graph for a bundle: every transitively
