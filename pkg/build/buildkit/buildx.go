@@ -75,6 +75,20 @@ func (b *Builder) BuildBundleImage(ctx context.Context, manifest *manifest.Manif
 
 	span.Info("Building bundle image")
 
+	// Validate the named contexts before connecting to docker, to fail fast
+	buildContexts, err := buildflags.ParseContextNames(opts.BuildContexts)
+	if err != nil {
+		return span.Errorf("error parsing the --build-context flags: %w", err)
+	}
+	namedContexts := toNamedContexts(buildContexts)
+
+	// "porter-internal-userfiles" is added by Porter for optimized builds
+	if b.IsFeatureEnabled(experimental.FlagOptimizedBundleBuild) {
+		if _, exists := namedContexts["porter-internal-userfiles"]; exists {
+			return span.Error(fmt.Errorf("the named context 'porter-internal-userfiles' is reserved by Porter when using the optimized-bundle-build experimental feature; please rename your build context"))
+		}
+	}
+
 	cli, err := docker.GetDockerClient()
 	if err != nil {
 		return span.Error(err)
@@ -126,11 +140,6 @@ func (b *Builder) BuildBundleImage(ctx context.Context, manifest *manifest.Manif
 	}
 	span.SetAttributes(tracing.ObjectAttribute("build-args", args))
 
-	buildContexts, err := buildflags.ParseContextNames(opts.BuildContexts)
-	if err != nil {
-		return span.Errorf("error parsing the --build-context flags: %w", err)
-	}
-
 	cacheFrom, err := parseCacheOptions(opts.CacheFrom)
 	if err != nil {
 		return span.Errorf("error parsing the --cache-from flags: %w", err)
@@ -146,16 +155,10 @@ func (b *Builder) BuildBundleImage(ctx context.Context, manifest *manifest.Manif
 		return span.Errorf("error parsing the --output flag: %w", err)
 	}
 
-	namedContexts := toNamedContexts(buildContexts)
 	var contextPath string
 
 	// Use optimized build context when feature flag is enabled
 	if b.IsFeatureEnabled(experimental.FlagOptimizedBundleBuild) {
-		// Validate that user hasn't defined a "porter-internal-userfiles" named context
-		if _, exists := namedContexts["porter-internal-userfiles"]; exists {
-			return span.Error(fmt.Errorf("the named context 'porter-internal-userfiles' is reserved by Porter when using the optimized-bundle-build experimental feature; please rename your build context"))
-		}
-
 		// Build from .cnab directory as context, add parent dir as named context for user files
 		namedContexts["porter-internal-userfiles"] = buildx.NamedContext{Path: b.Getwd()}
 		contextPath = filepath.Join(b.Getwd(), build.LOCAL_CNAB)
