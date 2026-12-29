@@ -69,9 +69,9 @@ func TestBuildJobInstallations_DiamondRecordsBothReferences(t *testing.T) {
 
 	// root requires A and B; both A and B require C (a new dependency).
 	tg := newTestGraph()
-	depA := tg.addNode("depA-ref")
-	depB := tg.addNode("depB-ref")
-	depC := tg.addNode("depC-ref")
+	depA := tg.addNode("dep-a-ref")
+	depB := tg.addNode("dep-b-ref")
+	depC := tg.addNode("dep-c-ref")
 	tg.addRequires(tg.g.Root, depA, "a")
 	tg.addRequires(tg.g.Root, depB, "b")
 	tg.addRequires(depA, depC, "c")

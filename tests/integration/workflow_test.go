@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -33,8 +34,8 @@ func TestRunWorkflow(t *testing.T) {
 	require.NoError(t, err, "could not create temp directory")
 	defer os.RemoveAll(bunDir)
 
-	publishWorkflowTestBundle(ctx, p, "workflow-producer", bunDir)
-	publishWorkflowTestBundle(ctx, p, "workflow-consumer", bunDir)
+	publishWorkflowTestBundle(ctx, p, "workflow-producer", bunDir, "")
+	publishWorkflowTestBundle(ctx, p, "workflow-consumer", bunDir, "")
 
 	producerID := cnab.NewULID()
 	producer := storage.NewInstallation(namespace, "producer")
@@ -88,14 +89,44 @@ func TestRunWorkflow(t *testing.T) {
 	output, err := p.Installations.GetLastOutput(ctx, namespace, "consumer", "received")
 	require.NoError(t, err, "the consumer did not produce its output")
 	assert.Equal(t, "10.0.0.1", string(output.Value), "the consumer did not run with the producer's output")
+
+	// A new version of the producer is upgraded in place
+	publishWorkflowTestBundle(ctx, p, "workflow-producer", filepath.Join(bunDir, "v2"), "0.2.0")
+	upgraded, err := p.Installations.GetInstallation(ctx, namespace, "producer")
+	require.NoError(t, err)
+	upgraded.Bundle.Version = "0.2.0"
+
+	upgradeID := cnab.NewULID()
+	bump := storage.NewWorkflow(namespace)
+	bump.Root = upgradeID
+	bump.Stages = []storage.Stage{
+		{Jobs: map[string]storage.Job{
+			upgradeID: {ID: upgradeID, Action: cnab.ActionUpgrade, Installation: upgraded},
+		}},
+	}
+	require.NoError(t, p.RunWorkflow(ctx, bump), "upgrading with the workflow failed")
+
+	upgraded, err = p.Installations.GetInstallation(ctx, namespace, "producer")
+	require.NoError(t, err)
+	require.Equal(t, cnab.ActionUpgrade, upgraded.Status.Action)
+	require.Equal(t, cnab.StatusSucceeded, upgraded.Status.ResultStatus)
+	require.Equal(t, "0.2.0", upgraded.Status.BundleVersion)
 }
 
-// publishWorkflowTestBundle publishes a bundle from build/testdata/bundles.
-func publishWorkflowTestBundle(ctx context.Context, p *porter.TestPorter, name string, bunDir string) {
+// publishWorkflowTestBundle publishes a bundle from build/testdata/bundles,
+// optionally as another version than the one in its manifest.
+func publishWorkflowTestBundle(ctx context.Context, p *porter.TestPorter, name string, bunDir string, version string) {
 	dir := filepath.Join(bunDir, name)
 	require.NoError(p.T(), p.FileSystem.MkdirAll(dir, 0o755), "could not create the directory for %s", name)
 	p.TestConfig.TestContext.AddTestDirectory(filepath.Join(p.RepoRoot, "build/testdata/bundles", name), dir)
 	p.Chdir(dir)
+	if version != "" {
+		manifestPath := filepath.Join(dir, "porter.yaml")
+		contents, err := p.FileSystem.ReadFile(manifestPath)
+		require.NoError(p.T(), err, "could not read the manifest of %s", name)
+		contents = bytes.Replace(contents, []byte("version: 0.1.0"), []byte("version: "+version), 1)
+		require.NoError(p.T(), p.FileSystem.WriteFile(manifestPath, contents, 0o644), "could not set the version of %s", name)
+	}
 
 	publishOpts := porter.PublishOptions{}
 	publishOpts.Force = true

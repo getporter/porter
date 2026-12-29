@@ -1,11 +1,9 @@
 package porter
 
 import (
-	"context"
 	"testing"
 
 	"get.porter.sh/porter/pkg/cnab"
-	cnabtooci "get.porter.sh/porter/pkg/cnab/cnab-to-oci"
 	"get.porter.sh/porter/pkg/storage"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/assert"
@@ -15,21 +13,7 @@ import (
 func TestBuildJobRuns(t *testing.T) {
 	t.Parallel()
 
-	p := NewTestPorter(t)
-	defer p.Close()
-
 	installBun := leafTestBundle("mysql")
-	pullDigests := map[string]string{
-		"localhost:5000/redis:v2.0.0": testDigestB,
-	}
-	mockPull := newMockPullBundle(map[string]cnab.ExtendedBundle{
-		"localhost:5000/redis:v2.0.0": leafTestBundle("redis"),
-	})
-	p.TestRegistry.MockPullBundle = func(ctx context.Context, ref cnab.OCIReference, opts cnabtooci.RegistryOptions) (cnab.BundleReference, error) {
-		bunRef, err := mockPull(ctx, ref, opts)
-		bunRef.Digest = digest.Digest(pullDigests[ref.String()])
-		return bunRef, err
-	}
 
 	tg := newTestGraph()
 
@@ -47,8 +31,7 @@ func TestBuildJobRuns(t *testing.T) {
 	upgradeDep := NodeKey{Reference: "localhost:5000/redis:v2.0.0"}
 	upgradeInst := storage.NewInstallation("dev", "redis")
 	upgradeInst.Bundle = storage.OCIReferenceParts{Repository: "localhost:5000/redis", Tag: "v1.0.0"}
-	upgradeInst.Status.BundleDigest = testDigestB
-	tg.g.Nodes[upgradeDep] = &Node{Key: upgradeDep, ResolvedInstallation: &upgradeInst}
+	tg.g.Nodes[upgradeDep] = &Node{Key: upgradeDep, Bundle: leafTestBundle("redis"), Digest: testDigestB, ChangedInstallation: &upgradeInst}
 	tg.addRequires(tg.g.Root, upgradeDep, "redis")
 
 	tg.g.Nodes[tg.g.Root].Bundle = leafTestBundle("root")
@@ -74,8 +57,7 @@ func TestBuildJobRuns(t *testing.T) {
 		upgradeDep: cnab.ActionUpgrade,
 	}
 
-	runs, statuses, err := buildJobRuns(context.Background(), p.Porter, tg.g, jobIDs, installations, actions, rootRef, ExplainOpts{})
-	require.NoError(t, err)
+	runs, statuses := buildJobRuns(tg.g, jobIDs, installations, actions, rootRef)
 
 	// Skipped job: no Run, status is immediately succeeded.
 	skipJobID := jobIDs[skipDep]
@@ -99,8 +81,7 @@ func TestBuildJobRuns(t *testing.T) {
 	assert.Equal(t, "localhost:5000/myapp:v2.0.0", rootRun.BundleReference)
 	assert.Equal(t, storage.JobStatus{RunID: installRun.ID, Status: cnab.StatusPending}, statuses[installJobID])
 
-	// Upgrade job: Node.Bundle was never pulled by the graph builder, so
-	// buildJobRuns must pull it on demand via the mocked registry.
+	// Upgrade job: Run created from the pulled Node.Bundle.
 	upgradeJobID := jobIDs[upgradeDep]
 	upgradeRun, ok := runs[upgradeJobID]
 	require.True(t, ok)
@@ -110,14 +91,8 @@ func TestBuildJobRuns(t *testing.T) {
 	assert.Equal(t, storage.JobStatus{RunID: upgradeRun.ID, Status: cnab.StatusPending}, statuses[upgradeJobID])
 }
 
-func TestBuildJobRuns_UsesNodeDigestWithoutRepulling(t *testing.T) {
+func TestBuildJobRuns_UsesNodeDigest(t *testing.T) {
 	t.Parallel()
-
-	p := NewTestPorter(t)
-	defer p.Close()
-	p.TestRegistry.MockPullBundle = func(context.Context, cnab.OCIReference, cnabtooci.RegistryOptions) (cnab.BundleReference, error) {
-		return cnab.BundleReference{}, assert.AnError
-	}
 
 	const ref = "localhost:5000/mysql:v1.0.0"
 	tg := newTestGraph()
@@ -135,9 +110,6 @@ func TestBuildJobRuns_UsesNodeDigestWithoutRepulling(t *testing.T) {
 	rootRef := cnab.BundleReference{Reference: cnab.MustParseOCIReference("localhost:5000/myapp:v1.0.0"), Digest: digest.Digest(testDigestA)}
 	actions := map[NodeKey]string{tg.g.Root: cnab.ActionInstall, dep: cnab.ActionInstall}
 
-	// Force must have no effect, and no registry call may be made.
-	opts := ExplainOpts{BundleReferenceOptions: BundleReferenceOptions{BundlePullOptions: BundlePullOptions{Force: true}}}
-	runs, _, err := buildJobRuns(context.Background(), p.Porter, tg.g, jobIDs, installations, actions, rootRef, opts)
-	require.NoError(t, err)
+	runs, _ := buildJobRuns(tg.g, jobIDs, installations, actions, rootRef)
 	assert.Equal(t, testDigestB, runs[jobIDs[dep]].BundleDigest)
 }

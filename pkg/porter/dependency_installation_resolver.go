@@ -7,6 +7,7 @@ import (
 	"get.porter.sh/porter/pkg/cnab"
 	v2 "get.porter.sh/porter/pkg/cnab/extensions/dependencies/v2"
 	"get.porter.sh/porter/pkg/storage"
+	"github.com/Masterminds/semver/v3"
 	"github.com/cnabio/cnab-go/bundle"
 )
 
@@ -57,8 +58,9 @@ func requiredOutputNames(alias string, dep v2.Dependency, refsByToAlias map[stri
 
 // findExistingInstallation looks for an already-installed installation, in
 // namespace or the global namespace, that can be reused to satisfy lock
-// instead of pulling and installing a new instance of its bundle. Returns
-// nil (no error) when no candidate satisfies every rule.
+// instead of pulling and installing a new instance of its bundle. matches
+// decides whether a candidate runs an acceptable bundle. Returns nil (no error)
+// when no candidate satisfies every rule.
 //
 // required may include names contributed by a declared bundle interface
 // (see composeRequiredInterface), but only outputs are ever checked here
@@ -68,7 +70,7 @@ func requiredOutputNames(alias string, dep v2.Dependency, refsByToAlias map[stri
 // already running. Whether that should also hold for upgrade/uninstall/
 // custom actions against an existing installation is an open question
 // tracked by #2686, not resolved here.
-func findExistingInstallation(ctx context.Context, p *Porter, namespace string, lock cnab.DependencyLock, required []string) (*storage.Installation, error) {
+func findExistingInstallation(ctx context.Context, p *Porter, namespace string, lock cnab.DependencyLock, matches bundleCriteria, required []string) (*storage.Installation, error) {
 	if !lock.SharingMode {
 		// A dependency with sharing disabled must never reuse an
 		// installation, the same as it never collapses with another node
@@ -85,16 +87,9 @@ func findExistingInstallation(ctx context.Context, p *Porter, namespace string, 
 	// backend, because the label's name contains dots ("sh.porter.SharingGroup")
 	// which not every backend can address as a single key in a nested field.
 	//
-	// lock.Reference is normally digest-pinned (see candidateMatchesBundle),
-	// so filtering on the recorded digest narrows candidates at the query
-	// level in the common case instead of loading every installation of the
-	// bundle to compare in Go.
-	var digest string
-	if ref.HasDigest() {
-		digest = ref.Digest().String()
-	}
-
-	candidates, err := p.Installations.FindDependencyCandidates(ctx, namespace, ref.Repository(), digest)
+	// The query isn't narrowed by digest, because a version that satisfies the
+	// constraint can have another digest than the one that lock resolved to.
+	candidates, err := p.Installations.FindDependencyCandidates(ctx, namespace, ref.Repository(), "")
 	if err != nil {
 		return nil, err
 	}
@@ -110,7 +105,7 @@ func findExistingInstallation(ctx context.Context, p *Porter, namespace string, 
 			continue
 		}
 
-		if !candidateMatchesBundle(candidate, ref) {
+		if !matches(candidate, ref) {
 			continue
 		}
 
@@ -124,18 +119,13 @@ func findExistingInstallation(ctx context.Context, p *Porter, namespace string, 
 	return nil, nil
 }
 
-// candidateMatchesBundle reports whether candidate is currently running the
-// bundle identified by ref. A published bundle's dependency references are
-// typically rewritten to a content digest at publish time (so lock.Reference
-// here is usually digest-pinned, e.g. "repo@sha256:..."), while an
-// installation is normally tracked by tag/version instead -- comparing the
-// two reference strings directly would almost never match. So when ref
-// carries a digest, this compares it against candidate's
-// Status.BundleDigest, the actual digest of the bundle content last run,
-// which is populated regardless of whether the installation was originally
-// referenced by tag or digest. Otherwise (ref has no digest, e.g. an
-// unpublished/local dependency reference) it falls back to comparing the
-// full reference string against how candidate is tracked.
+// bundleCriteria decides whether a candidate installation runs a bundle that is
+// acceptable for a dependency on ref.
+type bundleCriteria func(candidate storage.Installation, ref cnab.OCIReference) bool
+
+// candidateMatchesBundle reports whether candidate tracks the bundle identified
+// by ref, comparing the digest that it last ran when ref is pinned to one. This
+// is what is used when no version of the dependency is being planned.
 func candidateMatchesBundle(candidate storage.Installation, ref cnab.OCIReference) bool {
 	candidateRef, ok, err := candidate.Bundle.GetBundleReference()
 	if err != nil || !ok || candidateRef.Repository() != ref.Repository() {
@@ -147,6 +137,62 @@ func candidateMatchesBundle(candidate storage.Installation, ref cnab.OCIReferenc
 	}
 
 	return candidateRef.String() == ref.String()
+}
+
+// runsDependency reports whether candidate is successfully running a bundle
+// that satisfies a dependency on ref, with an optional version constraint. It
+// is judged by what last ran, not by what the installation was asked to track.
+func runsDependency(candidate storage.Installation, ref cnab.OCIReference, constraint string) bool {
+	ran, ok := ranReference(candidate)
+	if !ok || ran.Repository() != ref.Repository() || lastChangeFailed(candidate) {
+		return false
+	}
+
+	if satisfiesConstraint(candidate.Status.BundleVersion, constraint) {
+		return true
+	}
+
+	// A published bundle's dependency references are typically pinned to a
+	// digest, while an installation is normally tracked by tag or version
+	if ref.HasDigest() {
+		return candidate.Status.BundleDigest == ref.Digest().String()
+	}
+	return ran.String() == ref.String()
+}
+
+// ranReference is the bundle that last changed the installation, falling back
+// to the one it tracks when that wasn't recorded.
+func ranReference(inst storage.Installation) (cnab.OCIReference, bool) {
+	if inst.Status.BundleReference != "" {
+		ref, err := cnab.ParseOCIReference(inst.Status.BundleReference)
+		return ref, err == nil
+	}
+	ref, ok, err := inst.Bundle.GetBundleReference()
+	return ref, ok && err == nil
+}
+
+// lastChangeFailed reports whether the last install, upgrade or uninstall didn't
+// succeed, so that the installation isn't in the state that its recorded bundle says.
+func lastChangeFailed(inst storage.Installation) bool {
+	switch inst.Status.Action {
+	case cnab.ActionInstall, cnab.ActionUpgrade, cnab.ActionUninstall:
+		return inst.Status.ResultStatus != "" && inst.Status.ResultStatus != cnab.StatusSucceeded
+	}
+	return false
+}
+
+// satisfiesConstraint reports whether version is within the constraint. It is
+// false when there is no constraint, or either can't be parsed.
+func satisfiesConstraint(version string, constraint string) bool {
+	if constraint == "" {
+		return false
+	}
+	c, err := semver.NewConstraint(constraint)
+	if err != nil {
+		return false
+	}
+	v, err := semver.NewVersion(version)
+	return err == nil && c.Check(v)
 }
 
 // hasRequiredOutputs checks that every name in required is present among

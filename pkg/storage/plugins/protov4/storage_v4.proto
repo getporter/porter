@@ -40,7 +40,8 @@ service Storage {
   // --- cross-entity lookups that used to leak bson into pkg/porter ---
   // Installations that use the named credential/parameter set or depend on an installation.
   rpc FindInstallationsReferencing(FindReferencingRequest) returns (ListResponse);
-  // Candidates for dependency sharing: not uninstalled, bundle repository match,
+  // Candidates for dependency sharing: not uninstalled, bundle repository match
+  // (by status.bundleReference when bundle.repository is empty),
   // optional digest match, namespace in {"", namespace}. Local namespace first.
   rpc FindDependencyCandidates(FindDependencyCandidatesRequest) returns (ListResponse);
 }

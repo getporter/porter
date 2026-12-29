@@ -485,6 +485,9 @@ func testFindDependencyCandidates(t *testing.T, newBackend BackendFactory) {
 	}
 	uninstalled := bundle("example.com/db")
 	uninstalled["uninstalled"] = true
+	ran := func(reference string) map[string]interface{} {
+		return map[string]interface{}{"status": map[string]interface{}{"bundleReference": reference}}
+	}
 
 	mustPut(t, b, protov4.PutRequest_INSERT,
 		inst("", "global-db", withDigest("example.com/db", "sha256:aaa")),
@@ -504,6 +507,18 @@ func testFindDependencyCandidates(t *testing.T, newBackend BackendFactory) {
 		Namespace: "dev", Repository: "example.com/db"})
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"dev-db", "dev-db-old", "global-db"}, names(got.Documents), "without a digest, any version matches")
+
+	// porter install doesn't record the tracked bundle of a dependency
+	mustPut(t, b, protov4.PutRequest_INSERT,
+		inst("dev", "tagged", ran("example.com/untracked:v1.0.0")),
+		inst("dev", "digested", ran("example.com/untracked@sha256:aaa")),
+		inst("dev", "similar-repo", ran("example.com/untracked-other:v1.0.0")),
+		inst("dev", "similar-host", ran("exampleXcom/untracked:v1.0.0")),
+	)
+	got, err = b.FindDependencyCandidates(ctx, &protov4.FindDependencyCandidatesRequest{
+		Namespace: "dev", Repository: "example.com/untracked"})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"tagged", "digested"}, names(got.Documents), "without a tracked bundle, the bundle that ran matches")
 }
 
 func testSchemaDocument(t *testing.T, newBackend BackendFactory) {

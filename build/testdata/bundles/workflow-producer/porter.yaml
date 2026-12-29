@@ -12,6 +12,12 @@ install:
       arguments:
         - install
 
+upgrade:
+  - exec:
+      command: ./helpers.sh
+      arguments:
+        - install
+
 uninstall:
   - exec:
       command: echo
@@ -24,4 +30,5 @@ outputs:
     type: string
     applyTo:
       - install
+      - upgrade
     path: /cnab/app/outputs/ip

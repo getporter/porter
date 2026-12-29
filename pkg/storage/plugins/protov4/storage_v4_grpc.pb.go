@@ -53,7 +53,8 @@ type StorageClient interface {
 	// --- cross-entity lookups that used to leak bson into pkg/porter ---
 	// Installations that use the named credential/parameter set or depend on an installation.
 	FindInstallationsReferencing(ctx context.Context, in *FindReferencingRequest, opts ...grpc.CallOption) (*ListResponse, error)
-	// Candidates for dependency sharing: not uninstalled, bundle repository match,
+	// Candidates for dependency sharing: not uninstalled, bundle repository match
+	// (by status.bundleReference when bundle.repository is empty),
 	// optional digest match, namespace in {"", namespace}. Local namespace first.
 	FindDependencyCandidates(ctx context.Context, in *FindDependencyCandidatesRequest, opts ...grpc.CallOption) (*ListResponse, error)
 }
@@ -254,7 +255,8 @@ type StorageServer interface {
 	// --- cross-entity lookups that used to leak bson into pkg/porter ---
 	// Installations that use the named credential/parameter set or depend on an installation.
 	FindInstallationsReferencing(context.Context, *FindReferencingRequest) (*ListResponse, error)
-	// Candidates for dependency sharing: not uninstalled, bundle repository match,
+	// Candidates for dependency sharing: not uninstalled, bundle repository match
+	// (by status.bundleReference when bundle.repository is empty),
 	// optional digest match, namespace in {"", namespace}. Local namespace first.
 	FindDependencyCandidates(context.Context, *FindDependencyCandidatesRequest) (*ListResponse, error)
 }

@@ -1,10 +1,6 @@
 package porter
 
-import (
-	"fmt"
-
-	"get.porter.sh/porter/pkg/cnab"
-)
+import "get.porter.sh/porter/pkg/cnab"
 
 // JobActionSkip marks a Job that performs no bundle action because the
 // node it represents is already in sync with an existing, reusable
@@ -19,24 +15,15 @@ const JobActionSkip = "skip"
 // root bundle by the caller (e.g. porter install/upgrade) and is used
 // as-is, not re-derived.
 //
-// A brand-new dependency node (no ResolvedInstallation) always gets
-// cnab.ActionInstall. A node satisfied by an existing installation
-// (Node.ResolvedInstallation, set by GraphBuilder via
-// findExistingInstallation) is compared against its desired bundle
-// reference: JobActionSkip if it already matches, cnab.ActionUpgrade
-// otherwise. In practice findExistingInstallation only ever selects an
-// installation whose digest already matches the desired reference (see
-// candidateMatchesBundle in dependency_installation_resolver.go), so the
-// upgrade branch isn't reachable through today's graph-building path --
-// this comparison is kept as the correct, defensive check in case that
-// matching criteria loosens in the future (e.g. matching on
-// repository+sharing group alone).
+// A node satisfied by an existing installation (Node.ResolvedInstallation)
+// gets JobActionSkip. A node with an installed Node.ChangedInstallation gets
+// cnab.ActionUpgrade. Every other dependency node gets cnab.ActionInstall.
 //
-// This only compares bundle digest, not resolved parameter/credential
+// This doesn't compare resolved parameter/credential
 // values -- a dependency whose only change is an upstream wired value is
 // treated as in sync, since wiring (see workflow_wiring.go) is resolved
 // only after actions are determined here. Known limitation, not a bug.
-func ResolveNodeActions(g *Graph, rootAction string) (map[NodeKey]string, error) {
+func ResolveNodeActions(g *Graph, rootAction string) map[NodeKey]string {
 	actions := make(map[NodeKey]string, len(g.Nodes))
 
 	for key, node := range g.Nodes {
@@ -45,22 +32,15 @@ func ResolveNodeActions(g *Graph, rootAction string) (map[NodeKey]string, error)
 			continue
 		}
 
-		if node.ResolvedInstallation == nil {
-			actions[key] = cnab.ActionInstall
-			continue
-		}
-
-		ref, err := cnab.ParseOCIReference(key.Reference)
-		if err != nil {
-			return nil, fmt.Errorf("cannot determine the action for %s: %w", key, err)
-		}
-
-		if candidateMatchesBundle(*node.ResolvedInstallation, ref) {
+		switch {
+		case node.ResolvedInstallation != nil:
 			actions[key] = JobActionSkip
-		} else {
+		case node.ChangedInstallation != nil && node.ChangedInstallation.IsInstalled():
 			actions[key] = cnab.ActionUpgrade
+		default:
+			actions[key] = cnab.ActionInstall
 		}
 	}
 
-	return actions, nil
+	return actions
 }
