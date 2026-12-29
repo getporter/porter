@@ -261,8 +261,12 @@ func (p *Porter) checkDockerHostAccess(w storage.Workflow) error {
 // installation, by the same rules as porter install, upgrade and uninstall
 // without --force. Each job sees what the jobs before it will have done.
 func (p *Porter) checkJobActions(ctx context.Context, w storage.Workflow) error {
-	type state struct{ exists, installed bool }
+	type state struct {
+		exists, installed bool
+		users             []storage.InstallationReference
+	}
 	states := make(map[string]state)
+	inWorkflow := workflowInstallations(w)
 
 	var problems []error
 	for _, job := range jobsInRunOrder(w) {
@@ -278,7 +282,21 @@ func (p *Porter) checkJobActions(ctx context.Context, w storage.Workflow) error 
 				problems = append(problems, fmt.Errorf("job %s: %w", job.ID, err))
 				continue
 			}
-			s = state{exists: err == nil, installed: err == nil && saved.IsInstalled()}
+			s = state{exists: err == nil, installed: err == nil && saved.IsInstalled(), users: saved.Status.References}
+		}
+
+		// Another installation may have started to use a dependency after its
+		// upgrade was planned
+		if job.Action == cnab.ActionUpgrade && job.ID != w.Root {
+			var outside []string
+			for _, user := range s.users {
+				if !inWorkflow[user.Installation] {
+					outside = append(outside, user.Installation)
+				}
+			}
+			if len(outside) > 0 {
+				problems = append(problems, fmt.Errorf("job %s cannot upgrade %s, which is used by %s", job.ID, name, strings.Join(outside, ", ")))
+			}
 		}
 
 		switch job.Action {

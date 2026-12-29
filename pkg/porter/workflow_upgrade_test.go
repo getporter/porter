@@ -7,6 +7,7 @@ import (
 
 	"get.porter.sh/porter/pkg/cnab"
 	v2 "get.porter.sh/porter/pkg/cnab/extensions/dependencies/v2"
+	cnabprovider "get.porter.sh/porter/pkg/cnab/provider"
 	"get.porter.sh/porter/pkg/secrets"
 	"get.porter.sh/porter/pkg/storage"
 	"github.com/cnabio/cnab-go/bundle"
@@ -554,6 +555,119 @@ func TestPlanDependencies_Conflicts(t *testing.T) {
 		params := jobs["db"].Installation.Parameters.Parameters
 		require.Len(t, params, 1)
 		assert.Equal(t, "size", params[0].Name)
+	})
+}
+
+// planWorkflow builds the workflow that brings the installation dev/myapp, and
+// the dependencies of root, to the bundle in rootRef.
+func planWorkflow(t *testing.T, p *TestPorter, root cnab.ExtendedBundle, rootAction string, rootRef string) storage.Workflow {
+	t.Helper()
+	ctx := context.Background()
+	rootInst := storage.NewInstallation("dev", "myapp")
+	if saved, err := p.Installations.GetInstallation(ctx, "dev", "myapp"); err == nil {
+		rootInst = saved
+	}
+	require.NoError(t, retargetBundle(&rootInst, rootRef))
+
+	opts := ExplainOpts{MaxDependencyDepth: 10}
+	opts.Namespace = rootInst.Namespace
+	g, err := NewGraphBuilder(p.Porter, 10).WithRootAction(rootAction).BuildDependencyGraph(ctx, root, opts)
+	require.NoError(t, err)
+	require.NoError(t, matchDependencyInstallations(ctx, p.Porter, g, rootInst, rootAction))
+	actions := ResolveNodeActions(g, rootAction)
+	order, err := g.TopologicalOrder()
+	require.NoError(t, err)
+	installations, err := buildJobInstallations(g, order, rootInst.Namespace, rootInst)
+	require.NoError(t, err)
+	spec, jobIDs, err := buildWorkflowSpec(g)
+	require.NoError(t, err)
+
+	w := storage.NewWorkflow(rootInst.Namespace)
+	w.Root, w.Stages = spec.Root, spec.Stages
+	for key, id := range jobIDs {
+		for _, stage := range w.Stages {
+			if job, ok := stage.Jobs[id]; ok {
+				job.Action, job.Installation = actions[key], installations[key]
+				stage.Jobs[id] = job
+			}
+		}
+	}
+	return w
+}
+
+func TestPorter_RunWorkflow_DependencyVersions(t *testing.T) {
+	t.Parallel()
+
+	const appRef = "localhost:5000/myapp:v2.0.0"
+	ctx := context.Background()
+
+	// setup has an installed myapp, and a mysql that it shares
+	setup := func(t *testing.T, mysql storage.Installation) (*TestPorter, *fakeCNAB, cnab.ExtendedBundle) {
+		root := requiresMysql(mysqlV2)
+		p, f := newWorkflowTestPorter(t, map[string]cnab.ExtendedBundle{
+			appRef:  root,
+			mysqlV2: versionedBundle("mysql", "2.0.0"),
+		})
+		initStorage(p)
+		app := storage.NewInstallation("dev", "myapp")
+		now := time.Now()
+		app.Status.Installed = &now
+		p.TestInstallations.CreateInstallation(app)
+		p.TestInstallations.CreateInstallation(mysql)
+		f.onRun = func(args cnabprovider.ActionArguments) error {
+			recordSuccess(t, p, args)
+			return nil
+		}
+		return p, f, root
+	}
+
+	t.Run("upgrades a dependency before the bundle that requires it", func(t *testing.T) {
+		t.Parallel()
+		p, f, root := setup(t, installedMysql("mysql", "1.0.0", "dev/myapp"))
+
+		require.NoError(t, p.RunWorkflow(ctx, planWorkflow(t, p, root, cnab.ActionUpgrade, appRef)))
+
+		require.Len(t, f.ran, 2)
+		assert.Equal(t, "mysql", f.ran[0].Installation.Name)
+		assert.Equal(t, cnab.ActionUpgrade, f.ran[0].Run.Action)
+		assert.Equal(t, mysqlV2, f.ran[0].BundleReference.Reference.String())
+
+		again := planWorkflow(t, p, root, cnab.ActionUpgrade, appRef)
+		for _, job := range jobsInRunOrder(again) {
+			if job.Alias == "db" {
+				assert.Equal(t, JobActionSkip, job.Action, "the upgraded dependency should be up to date")
+			}
+		}
+	})
+
+	t.Run("does not upgrade a dependency that others started to use after planning", func(t *testing.T) {
+		t.Parallel()
+		p, f, root := setup(t, installedMysql("mysql", "1.0.0", "dev/myapp"))
+		w := planWorkflow(t, p, root, cnab.ActionUpgrade, appRef)
+		mysql, err := p.Installations.GetInstallation(ctx, "dev", "mysql")
+		require.NoError(t, err)
+		mysql.AddReference("dev/otherapp", "db")
+		require.NoError(t, p.Installations.UpdateInstallation(ctx, mysql))
+
+		err = p.RunWorkflow(ctx, w)
+
+		require.ErrorContains(t, err, "cannot upgrade dev/mysql, which is used by dev/otherapp")
+		assert.Empty(t, f.ran)
+	})
+
+	t.Run("records who uses a dependency that needed no change", func(t *testing.T) {
+		t.Parallel()
+		p, f, root := setup(t, installedMysql("mysql", "2.0.0", "dev/otherapp"))
+
+		require.NoError(t, p.RunWorkflow(ctx, planWorkflow(t, p, root, cnab.ActionUpgrade, appRef)))
+
+		require.Len(t, f.ran, 1)
+		saved, err := p.Installations.GetInstallation(ctx, "dev", "mysql")
+		require.NoError(t, err)
+		assert.Equal(t, []storage.InstallationReference{
+			{Installation: "dev/otherapp", Dependency: "db"},
+			{Installation: "dev/myapp", Dependency: "db"},
+		}, saved.Status.References)
 	})
 }
 

@@ -202,6 +202,15 @@ func (p *Porter) recoverJobStatus(ctx context.Context, status storage.JobStatus)
 	return status, nil
 }
 
+// workflowInstallations are the installations that the jobs of a workflow act on.
+func workflowInstallations(w storage.Workflow) map[string]bool {
+	installations := make(map[string]bool)
+	for _, job := range jobsInRunOrder(w) {
+		installations[job.Installation.String()] = true
+	}
+	return installations
+}
+
 // jobsInRunOrder lists the jobs of a workflow in the order that they run.
 func jobsInRunOrder(w storage.Workflow) []storage.Job {
 	var jobs []storage.Job
@@ -492,11 +501,36 @@ func (p *Porter) skipWorkflowJob(ctx context.Context, w *storage.Workflow, job s
 		return err
 	}
 
+	if err := p.saveJobReferences(ctx, *w, job); err != nil {
+		return fmt.Errorf("job %s: %w", job.ID, err)
+	}
+
 	w.UpdateJob(job.ID, func(s *storage.JobStatus) {
 		s.Status = cnab.StatusSucceeded
 		s.Message = "skipped, the installation is already up-to-date"
 	})
 	return p.saveWorkflow(ctx, w)
+}
+
+// saveJobReferences records on the saved installation of a skipped job which
+// installations of the workflow use it. A job that runs saves them with the
+// rest of its installation.
+func (p *Porter) saveJobReferences(ctx context.Context, w storage.Workflow, job storage.Job) error {
+	inWorkflow := workflowInstallations(w)
+	saved, err := p.Installations.GetInstallation(ctx, job.Installation.Namespace, job.Installation.Name)
+	if err != nil {
+		return err
+	}
+	changed := false
+	for _, ref := range job.Installation.Status.References {
+		if inWorkflow[ref.Installation] && saved.AddReference(ref.Installation, ref.Dependency) {
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return p.Installations.UpdateInstallation(ctx, saved)
 }
 
 // prepareWorkflowJob saves the installation that a job acts on, with the
