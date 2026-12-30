@@ -21,6 +21,8 @@ import (
 // RunWorkflow runs the execution plan described by a workflow: its stages
 // in order, and the jobs within each stage one at a time. The workflow's
 // status is saved as each job progresses so that it can be monitored.
+//
+// Running a workflow again runs only the jobs that haven't succeeded.
 func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 	ctx, span := tracing.StartSpan(ctx)
 	defer span.EndSpan()
@@ -32,27 +34,33 @@ func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 		return span.Error(fmt.Errorf("invalid workflow: %w", err))
 	}
 
-	// No job has run yet, whatever an earlier run of this workflow recorded
-	w.Status.Jobs = nil
+	// Only what was saved says what has run, not the caller's status
+	statuses, succeeded, err := p.reconcileSavedJobs(ctx, w)
+	if err != nil {
+		return span.Error(err)
+	}
+	w.Status.Jobs = statuses
 	if err := p.vetWorkflow(ctx, w); err != nil {
 		return span.Error(fmt.Errorf("invalid workflow: %w", err))
 	}
 
 	// The workflow is saved as it runs, so keep sensitive values out of it
-	w, err := p.sanitizeWorkflow(ctx, w)
+	w, err = p.sanitizeWorkflow(ctx, w, succeeded)
 	if err != nil {
 		return span.Error(err)
 	}
 
 	w.Status.Status = cnab.StatusPending
-	w.Status.Jobs = make(map[string]storage.JobStatus)
 	for _, stage := range w.Stages {
 		for id := range stage.Jobs {
-			w.Status.Jobs[id] = storage.JobStatus{Status: cnab.StatusPending}
+			if !w.HasSucceeded(id) {
+				// The job runs again, keeping the results of earlier attempts
+				w.Status.Jobs[id] = storage.JobStatus{Status: cnab.StatusPending, ResultIDs: w.Status.Jobs[id].ResultIDs}
+			}
 		}
 	}
 	w.Status.Modified = time.Now()
-	// Replace any status saved by an earlier run of this workflow
+	// An earlier run may have saved the workflow, what it recorded was kept above
 	if err := p.Workflows.UpsertWorkflow(ctx, w); err != nil {
 		return span.Error(fmt.Errorf("could not save workflow %s: %w", w.ID, err))
 	}
@@ -62,7 +70,9 @@ func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 		return span.Error(err)
 	}
 
-	jobs := jobsInRunOrder(w)
+	jobs := slices.DeleteFunc(jobsInRunOrder(w), func(job storage.Job) bool {
+		return w.HasSucceeded(job.ID)
+	})
 	for i, job := range jobs {
 		var err error
 		// What was checked before the first job may have changed since
@@ -84,6 +94,114 @@ func (p *Porter) RunWorkflow(ctx context.Context, w storage.Workflow) error {
 	return span.Error(p.saveWorkflow(ctx, &w))
 }
 
+// reconcileSavedJobs returns the status of the workflow's jobs from earlier runs of the
+// workflow, brought up to date with the results of their runs, and the jobs
+// that succeeded as they were saved. A job that succeeded isn't run again, so
+// it is an error to have changed it since.
+func (p *Porter) reconcileSavedJobs(ctx context.Context, w storage.Workflow) (map[string]storage.JobStatus, map[string]storage.Job, error) {
+	statuses := make(map[string]storage.JobStatus)
+	succeeded := make(map[string]storage.Job)
+	saved, err := p.Workflows.GetWorkflow(ctx, w.Namespace, w.ID)
+	if errors.Is(err, storage.ErrNotFound{}) {
+		return statuses, succeeded, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("could not get workflow %s: %w", w.ID, err)
+	}
+	for id, status := range saved.Status.Jobs {
+		job, ok := w.FindJob(id)
+		if !ok {
+			continue
+		}
+		if statuses[id], err = p.recoverJobStatus(ctx, status); err != nil {
+			return nil, nil, fmt.Errorf("job %s: %w", id, err)
+		}
+		if statuses[id].Status != cnab.StatusSucceeded {
+			continue
+		}
+		ran, _ := saved.FindJob(id)
+		changed, err := p.jobChanged(ctx, ran, job)
+		if err != nil {
+			return nil, nil, fmt.Errorf("job %s: %w", id, err)
+		}
+		if changed {
+			return nil, nil, fmt.Errorf("job %s already succeeded and has since changed, run the change as a new workflow", id)
+		}
+		succeeded[id] = ran
+	}
+	return statuses, succeeded, nil
+}
+
+// jobChanged determines if a job asks for something else than it did when it
+// was saved.
+func (p *Porter) jobChanged(ctx context.Context, saved storage.Job, job storage.Job) (bool, error) {
+	before, after := saved.Installation, job.Installation
+	if saved.Action != job.Action || saved.Alias != job.Alias || saved.SharingGroup != job.SharingGroup ||
+		!slices.Equal(slices.Sorted(slices.Values(saved.DependsOn)), slices.Sorted(slices.Values(job.DependsOn))) ||
+		!maps.Equal(before.Labels, after.Labels) ||
+		before.Namespace != after.Namespace || before.Name != after.Name || before.Bundle != after.Bundle ||
+		!slices.Equal(before.ParameterSets, after.ParameterSets) ||
+		!slices.Equal(before.CredentialSets, after.CredentialSets) {
+		return true, nil
+	}
+
+	same, err := p.sameSources(ctx, before.Parameters.Parameters, after.Parameters.Parameters)
+	if err != nil || !same {
+		return !same, err
+	}
+	same, err = p.sameSources(ctx, saved.Credentials, job.Credentials)
+	return !same, err
+}
+
+// sameSources determines if two lists of parameters or credentials supply the
+// same values. A value that is written out may have been moved to the secret
+// store when it was saved, so it is compared with the secret.
+func (p *Porter) sameSources(ctx context.Context, saved secrets.StrategyList, current secrets.StrategyList) (bool, error) {
+	if len(saved) != len(current) {
+		return false, nil
+	}
+	for _, m := range current {
+		i := slices.IndexFunc(saved, func(s secrets.SourceMap) bool { return s.Name == m.Name })
+		if i < 0 {
+			return false, nil
+		}
+		before := saved[i].Source
+		if before == m.Source {
+			continue
+		}
+		if !isLiteral(m) || before.Strategy != secrets.SourceSecret {
+			return false, nil
+		}
+		value, err := p.Secrets.Resolve(ctx, before.Strategy, before.Hint)
+		if err != nil {
+			return false, fmt.Errorf("could not compare %s with its saved value: %w", m.Name, err)
+		}
+		if value != m.Source.Hint {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// recoverJobStatus adds the results of a job's last run that its status is
+// missing, for example because porter stopped while the bundle was running. The
+// job succeeded when its run did, even if something failed afterwards.
+func (p *Porter) recoverJobStatus(ctx context.Context, status storage.JobStatus) (storage.JobStatus, error) {
+	if status.Status == cnab.StatusSucceeded || status.RunID == "" {
+		return status, nil
+	}
+
+	results, err := p.Installations.ListResults(ctx, status.RunID)
+	if err != nil {
+		return status, fmt.Errorf("could not list the results of run %s: %w", status.RunID, err)
+	}
+	status.AddResults(results)
+	if i := slices.IndexFunc(results, func(r storage.Result) bool { return r.Status == cnab.StatusSucceeded }); i >= 0 {
+		status.Status, status.ResultID, status.Message = cnab.StatusSucceeded, results[i].ID, ""
+	}
+	return status, nil
+}
+
 // jobsInRunOrder lists the jobs of a workflow in the order that they run.
 func jobsInRunOrder(w storage.Workflow) []storage.Job {
 	var jobs []storage.Job
@@ -99,11 +217,18 @@ func jobsInRunOrder(w storage.Workflow) []storage.Job {
 // literal values of sensitive parameters and of credentials are moved to the
 // secret store, and replaced with references to them. Wiring to the output
 // of another job is left as it is, it isn't resolved until the job runs.
-func (p *Porter) sanitizeWorkflow(ctx context.Context, w storage.Workflow) (storage.Workflow, error) {
+//
+// A job that has succeeded is kept as it was saved, which was made safe then.
+// Its bundle may no longer be available to do it again.
+func (p *Porter) sanitizeWorkflow(ctx context.Context, w storage.Workflow, succeeded map[string]storage.Job) (storage.Workflow, error) {
 	stages := make([]storage.Stage, len(w.Stages))
 	for i, stage := range w.Stages {
 		jobs := make(map[string]storage.Job, len(stage.Jobs))
 		for id, job := range stage.Jobs {
+			if saved, ok := succeeded[id]; ok {
+				jobs[id] = saved
+				continue
+			}
 			cleaned, err := p.sanitizeWorkflowJob(ctx, w.ID, job)
 			if err != nil {
 				return w, fmt.Errorf("could not remove sensitive values from job %s: %w", id, err)
@@ -488,15 +613,7 @@ func (p *Porter) recordJobResults(ctx context.Context, w *storage.Workflow, jobI
 		return fmt.Errorf("could not list the results of run %s: %w", runID, err)
 	}
 
-	w.UpdateJob(jobID, func(s *storage.JobStatus) {
-		s.ResultIDs = nil
-		for _, r := range results {
-			s.ResultIDs = append(s.ResultIDs, r.ID)
-		}
-		if len(s.ResultIDs) > 0 {
-			s.ResultID = s.ResultIDs[len(s.ResultIDs)-1]
-		}
-	})
+	w.UpdateJob(jobID, func(s *storage.JobStatus) { s.AddResults(results) })
 	return nil
 }
 

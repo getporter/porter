@@ -3,13 +3,17 @@ package porter
 import (
 	"sort"
 
+	"get.porter.sh/porter/pkg/cnab"
 	v2 "get.porter.sh/porter/pkg/cnab/extensions/dependencies/v2"
 )
 
-// wiringRef is a candidate wiring edge discovered while scanning one
-// dependency's Parameters/Credentials/Outputs maps, identified by alias
-// within a single Requires map. The builder resolves both aliases to
-// NodeKeys once it knows each dependency's resolved reference.
+// wiringRef is a use of a dependency's output, identified by alias within a
+// single Requires map. Refs from extractWiringRefs are candidate wiring edges,
+// found in another dependency's Parameters/Credentials/Outputs maps; the
+// builder resolves both aliases to NodeKeys once it knows each dependency's
+// resolved reference. Refs from extractParameterSourceRefs have an empty
+// FromAlias, because the bundle itself is the consumer, and never become
+// edges.
 type wiringRef struct {
 	FromAlias string
 	ToAlias   string
@@ -76,6 +80,34 @@ func extractWiringRefs(requires map[string]v2.Dependency) (refs []wiringRef, dan
 	return refs, dangling, invalid
 }
 
+// extractParameterSourceRefs returns a ref for each dependency output that
+// bun itself consumes through a parameter source, e.g. a parameter declared
+// with source: {dependency, output}. FromAlias is empty: the consumer is bun.
+func extractParameterSourceRefs(bun cnab.ExtendedBundle) ([]wiringRef, error) {
+	if !bun.HasParameterSources() {
+		return nil, nil
+	}
+
+	paramSources, err := bun.ReadParameterSources()
+	if err != nil {
+		return nil, err
+	}
+
+	var refs []wiringRef
+	for paramName, paramSource := range paramSources {
+		for _, source := range paramSource.ListSourcesByPriority() {
+			if depOutput, ok := source.(cnab.DependencyOutputParameterSource); ok {
+				refs = append(refs, wiringRef{
+					ToAlias: depOutput.Dependency,
+					Detail:  WiringDetail{Field: "parameters", FieldName: paramName, SourceOutput: depOutput.OutputName},
+				})
+			}
+		}
+	}
+
+	return refs, nil
+}
+
 // wiringRefLess orders by (FromAlias, Field, FieldName, ToAlias,
 // SourceOutput). The first three alone can tie -- a single field value can
 // embed multiple cross-dependency references (ParseAllDependencySources) --
@@ -133,7 +165,13 @@ func extractDependencyWiringRefs(depName string, dep v2.Dependency, requires map
 				}
 
 				if src.Dependency == depName {
-					// A dependency can't reference its own output: it isn't
+					// An outputs mapping may name its own output in long
+					// form: it promotes the output and isn't a wiring edge.
+					if field.name == "outputs" {
+						continue
+					}
+
+					// A dependency can't be passed its own output: it isn't
 					// available until after the dependency itself has run.
 					dangling = append(dangling, danglingWiringRef{FromAlias: depName, ToAlias: src.Dependency, Detail: detail, SelfReference: true})
 					continue

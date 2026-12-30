@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"get.porter.sh/porter/pkg/cache"
 	"get.porter.sh/porter/pkg/cnab"
 	v2 "get.porter.sh/porter/pkg/cnab/extensions/dependencies/v2"
 	cnabprovider "get.porter.sh/porter/pkg/cnab/provider"
@@ -139,8 +140,52 @@ func bundlesFor(t *testing.T, w storage.Workflow) map[string]cnab.ExtendedBundle
 	return bundles
 }
 
+// recordSuccess updates the installation of a run, as the runtime does when the
+// run succeeds.
+func recordSuccess(t *testing.T, p *TestPorter, args cnabprovider.ActionArguments) {
+	ctx := context.Background()
+	inst, err := p.Installations.GetInstallation(ctx, args.Installation.Namespace, args.Installation.Name)
+	require.NoError(t, err)
+	inst.ApplyResult(args.Run, args.Run.NewResult(cnab.StatusSucceeded))
+	require.NoError(t, p.Installations.UpdateInstallation(ctx, inst))
+}
+
 func TestPorter_RunWorkflow(t *testing.T) {
 	ctx := context.Background()
+
+	t.Run("reruns a partly failed workflow without repeating the jobs that succeeded", func(t *testing.T) {
+		db := workflowJob("01DB", "db")
+		app := workflowJob("01APP", "app", "01DB")
+		app.Installation.Parameters.Parameters = secrets.StrategyList{wiredToOutput("conn", "01DB", "conn")}
+		w, bundles := dbAndApp(t, app)
+		setJobBundle(t, bundles, db, bundleWithStringOutput("db", "conn"))
+		setJobBundle(t, bundles, app, bundleWithStringParam("app", "conn"))
+		p, f := newWorkflowTestPorter(t, bundles)
+		f.onRun = func(args cnabprovider.ActionArguments) error {
+			if args.Installation.Name != "db" {
+				return errors.New("boom")
+			}
+			recordSuccess(t, p, args)
+			o := savedOutput("db", "conn", storage.Output{Value: []byte("db:5432")})
+			o.RunID, o.ResultID = args.Run.ID, "01RESULT"
+			return p.Installations.InsertOutput(ctx, o)
+		}
+		require.ErrorContains(t, p.RunWorkflow(ctx, w), "boom")
+		dbRunID := f.ran[0].Run.ID
+		f.ran, f.onRun = nil, nil
+
+		require.NoError(t, p.RunWorkflow(ctx, w))
+
+		require.Len(t, f.ran, 1)
+		assert.Equal(t, "app", f.ran[0].Installation.Name)
+		got, err := p.Workflows.GetWorkflow(ctx, w.Namespace, w.ID)
+		require.NoError(t, err)
+		assert.Equal(t, cnab.StatusSucceeded, got.Status.Status)
+		assert.Equal(t, cnab.StatusSucceeded, got.Status.Jobs["01DB"].Status)
+		assert.Equal(t, dbRunID, got.Status.Jobs["01DB"].RunID)
+		assert.Equal(t, cnab.StatusSucceeded, got.Status.Jobs["01APP"].Status)
+		assert.Empty(t, got.Status.Jobs["01APP"].Message, "the earlier failure should be gone")
+	})
 
 	t.Run("requires the dependencies-v2 feature flag", func(t *testing.T) {
 		p, f := newWorkflowTestPorter(t, nil)
@@ -613,7 +658,197 @@ func TestPorter_RunWorkflow(t *testing.T) {
 		p, _ := newWorkflowTestPorter(t, bundlesFor(t, w))
 		require.NoError(t, p.RunWorkflow(ctx, w))
 
-		require.NoError(t, p.RunWorkflow(ctx, w), "running the same workflow again should replace its saved status")
+		require.NoError(t, p.RunWorkflow(ctx, w), "running a finished workflow again should do nothing")
+	})
+
+	t.Run("keeps the results of earlier attempts of a job that is run again", func(t *testing.T) {
+		w := workflowOf([]storage.Job{workflowJob("01MYSQL", "mysql")})
+		p, f := newWorkflowTestPorter(t, bundlesFor(t, w))
+		// attempt makes the next run of the job record a result
+		attempt := func(resultID string, runErr error) {
+			f.onRun = func(args cnabprovider.ActionArguments) error {
+				require.NoError(t, p.Installations.InsertResult(ctx, storage.Result{
+					SchemaVersion: storage.DefaultInstallationSchemaVersion,
+					ID:            resultID, Namespace: "dev", Installation: "mysql",
+					RunID: args.Run.ID,
+				}))
+				return runErr
+			}
+		}
+		attempt("01RESULT1", errors.New("boom"))
+		require.ErrorContains(t, p.RunWorkflow(ctx, w), "boom")
+		attempt("01RESULT2", nil)
+
+		require.NoError(t, p.RunWorkflow(ctx, w))
+
+		got, err := p.Workflows.GetWorkflow(ctx, w.Namespace, w.ID)
+		require.NoError(t, err)
+		job := got.Status.Jobs["01MYSQL"]
+		assert.Equal(t, []string{"01RESULT1", "01RESULT2"}, job.ResultIDs)
+		assert.Equal(t, "01RESULT2", job.ResultID)
+		assert.Equal(t, f.ran[1].Run.ID, job.RunID)
+	})
+
+	t.Run("does not repeat a job that succeeded before its status could be saved", func(t *testing.T) {
+		w := workflowOf([]storage.Job{workflowJob("01MYSQL", "mysql")})
+		p, f := newWorkflowTestPorter(t, bundlesFor(t, w))
+		f.onRun = func(args cnabprovider.ActionArguments) error {
+			recordSuccess(t, p, args)
+			return p.Installations.InsertResult(ctx, storage.Result{
+				SchemaVersion: storage.DefaultInstallationSchemaVersion,
+				ID:            "01RESULT", Namespace: "dev", Installation: "mysql",
+				RunID: args.Run.ID, Status: cnab.StatusSucceeded,
+			})
+		}
+		require.NoError(t, p.RunWorkflow(ctx, w))
+		runID := f.ran[0].Run.ID
+		// Leave the status as it is saved when the job starts, which is what
+		// remains if porter stops while the bundle is running
+		saved, err := p.Workflows.GetWorkflow(ctx, w.Namespace, w.ID)
+		require.NoError(t, err)
+		saved.Status.Jobs["01MYSQL"] = storage.JobStatus{Status: cnab.StatusRunning, RunID: runID}
+		require.NoError(t, p.Workflows.UpdateWorkflow(ctx, saved))
+		f.ran = nil
+
+		require.NoError(t, p.RunWorkflow(ctx, w))
+
+		require.Empty(t, f.ran)
+		got, err := p.Workflows.GetWorkflow(ctx, w.Namespace, w.ID)
+		require.NoError(t, err)
+		assert.Equal(t, storage.JobStatus{Status: cnab.StatusSucceeded, RunID: runID, ResultID: "01RESULT", ResultIDs: []string{"01RESULT"}}, got.Status.Jobs["01MYSQL"])
+	})
+
+	t.Run("rejects a rerun that changes a job that succeeded", func(t *testing.T) {
+		db := workflowJob("01DB", "db")
+		w := workflowOf([]storage.Job{db}, []storage.Job{workflowJob("01APP", "app", "01DB")})
+		bundles := bundlesFor(t, w)
+		p, f := newWorkflowTestPorter(t, bundles)
+		f.failRefs["example.com/app:v1.0.0"] = errors.New("boom")
+		require.ErrorContains(t, p.RunWorkflow(ctx, w), "boom")
+		f.ran = nil
+		db.Installation.Bundle.Version = "v2.0.0"
+		w.Stages[0].Jobs["01DB"] = db
+
+		err := p.RunWorkflow(ctx, w)
+
+		require.ErrorContains(t, err, "job 01DB already succeeded and has since changed")
+		require.Empty(t, f.ran)
+		got, err := p.Workflows.GetWorkflow(ctx, w.Namespace, w.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "v1.0.0", got.Stages[0].Jobs["01DB"].Installation.Bundle.Version, "the saved workflow should not change")
+	})
+
+	// failedAfterSecrets runs a workflow where db succeeds, with a sensitive
+	// parameter and a credential written out, and app then fails.
+	failedAfterSecrets := func(t *testing.T) (storage.Workflow, *TestPorter, *fakeCNAB) {
+		db := workflowJob("01DB", "db")
+		db.Installation.Parameters.Parameters = secrets.StrategyList{valueOf("password", "hunter2")}
+		db.Credentials = secrets.StrategyList{valueOf("token", "abc123")}
+		w := workflowOf([]storage.Job{db}, []storage.Job{workflowJob("01APP", "app", "01DB")})
+		bundles := bundlesFor(t, w)
+		setJobBundle(t, bundles, db, declareCredentials(markParamSensitive(bundleWithStringParam("db", "password"), "password"), "token"))
+		p, f := newWorkflowTestPorter(t, bundles)
+		f.failRefs["example.com/app:v1.0.0"] = errors.New("boom")
+		require.ErrorContains(t, p.RunWorkflow(ctx, w), "boom")
+		f.ran, f.failRefs = nil, nil
+		return w, p, f
+	}
+
+	t.Run("reruns when the secrets of a job that succeeded are unchanged", func(t *testing.T) {
+		w, p, f := failedAfterSecrets(t)
+
+		require.NoError(t, p.RunWorkflow(ctx, w))
+
+		require.Len(t, f.ran, 1)
+		got, err := p.Workflows.GetWorkflow(ctx, w.Namespace, w.ID)
+		require.NoError(t, err)
+		saved := got.Stages[0].Jobs["01DB"]
+		assert.Equal(t, secrets.SourceSecret, saved.Installation.Parameters.Parameters[0].Source.Strategy, "the sensitive parameter should stay in the secret store")
+		assert.Equal(t, secrets.SourceSecret, saved.Credentials[0].Source.Strategy, "the credential should stay in the secret store")
+	})
+
+	for name, change := range map[string]func(*storage.Job){
+		"sensitive parameter": func(j *storage.Job) {
+			j.Installation.Parameters.Parameters = secrets.StrategyList{valueOf("password", "changed")}
+		},
+		"credential": func(j *storage.Job) { j.Credentials = secrets.StrategyList{valueOf("token", "changed")} },
+	} {
+		t.Run("rejects a rerun that changes the "+name+" of a job that succeeded", func(t *testing.T) {
+			w, p, f := failedAfterSecrets(t)
+			db := w.Stages[0].Jobs["01DB"]
+			change(&db)
+			w.Stages[0].Jobs["01DB"] = db
+
+			err := p.RunWorkflow(ctx, w)
+
+			require.ErrorContains(t, err, "job 01DB already succeeded and has since changed")
+			require.Empty(t, f.ran)
+		})
+	}
+
+	t.Run("reruns when the bundle of a job that succeeded is gone", func(t *testing.T) {
+		db := workflowJob("01DB", "db")
+		db.Installation.Parameters.Parameters = secrets.StrategyList{valueOf("color", "red")}
+		w := workflowOf([]storage.Job{db}, []storage.Job{workflowJob("01APP", "app", "01DB")})
+		bundles := bundlesFor(t, w)
+		setJobBundle(t, bundles, db, bundleWithStringParam("db", "color"))
+		p, f := newWorkflowTestPorter(t, bundles)
+		f.failRefs["example.com/app:v1.0.0"] = errors.New("boom")
+		require.ErrorContains(t, p.RunWorkflow(ctx, w), "boom")
+		f.ran, f.failRefs = nil, nil
+		// The bundle is gone from both the cache and the registry
+		p.TestCache.FindBundleMock = func(cnab.OCIReference) (cache.CachedBundle, bool, error) {
+			return cache.CachedBundle{}, false, nil
+		}
+		delete(bundles, "example.com/db:v1.0.0")
+
+		require.NoError(t, p.RunWorkflow(ctx, w))
+
+		require.Len(t, f.ran, 1)
+	})
+
+	// failedAfterDB runs a workflow where db, which depends on two other jobs,
+	// succeeds and app then fails.
+	failedAfterDB := func(t *testing.T) (storage.Workflow, *TestPorter, *fakeCNAB) {
+		w := workflowOf(
+			[]storage.Job{workflowJob("01CACHE", "cache"), workflowJob("01OTHER", "other")},
+			[]storage.Job{workflowJob("01DB", "db", "01CACHE", "01OTHER")},
+			[]storage.Job{workflowJob("01APP", "app", "01DB")})
+		p, f := newWorkflowTestPorter(t, bundlesFor(t, w))
+		f.failRefs["example.com/app:v1.0.0"] = errors.New("boom")
+		require.ErrorContains(t, p.RunWorkflow(ctx, w), "boom")
+		f.ran, f.failRefs = nil, nil
+		return w, p, f
+	}
+
+	for name, change := range map[string]func(*storage.Job){
+		"labels":        func(j *storage.Job) { j.Installation.Labels = map[string]string{"team": "new"} },
+		"dependencies":  func(j *storage.Job) { j.DependsOn = []string{"01CACHE"} },
+		"alias":         func(j *storage.Job) { j.Alias = "database" },
+		"sharing group": func(j *storage.Job) { j.SharingGroup = "shared" },
+	} {
+		t.Run("rejects a rerun that changes the "+name+" of a job that succeeded", func(t *testing.T) {
+			w, p, f := failedAfterDB(t)
+			db := w.Stages[1].Jobs["01DB"]
+			change(&db)
+			w.Stages[1].Jobs["01DB"] = db
+
+			err := p.RunWorkflow(ctx, w)
+
+			require.ErrorContains(t, err, "job 01DB already succeeded and has since changed")
+			require.Empty(t, f.ran)
+		})
+	}
+
+	t.Run("reruns when the dependencies of a job that succeeded are reordered", func(t *testing.T) {
+		w, p, f := failedAfterDB(t)
+		db := w.Stages[1].Jobs["01DB"]
+		db.DependsOn = []string{"01OTHER", "01CACHE"}
+		w.Stages[1].Jobs["01DB"] = db
+
+		require.NoError(t, p.RunWorkflow(ctx, w))
+
+		require.Len(t, f.ran, 1)
 	})
 
 	t.Run("records the result of each job's run", func(t *testing.T) {

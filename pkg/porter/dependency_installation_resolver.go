@@ -7,21 +7,23 @@ import (
 	"get.porter.sh/porter/pkg/cnab"
 	v2 "get.porter.sh/porter/pkg/cnab/extensions/dependencies/v2"
 	"get.porter.sh/porter/pkg/storage"
+	"github.com/cnabio/cnab-go/bundle"
 )
 
-// selfOutputReference matches a dependency's Outputs map value that promotes
-// one of its own outputs to its parent verbatim, e.g. "${outputs.connstr}".
-// This is distinct from v2.ParseAllDependencySources, which only recognizes
-// values prefixed with "bundle." (a sibling dependency's output, or the root
-// bundle's own output) -- a bare "outputs.NAME" reference is this
-// dependency's own output and never matched by that parser.
-var selfOutputReference = regexp.MustCompile(`^\$\{\s*outputs\.([^\s}]+)\s*\}$`)
+// selfOutputReference matches a reference to a dependency's own output within
+// its Outputs map values, e.g. "${outputs.connstr}". This is distinct from
+// v2.ParseAllDependencySources, which only recognizes values prefixed with
+// "bundle." (a sibling dependency's output, or the root bundle's own output)
+// -- a bare "outputs.NAME" reference is this dependency's own output and never
+// matched by that parser.
+var selfOutputReference = regexp.MustCompile(`\$\{\s*outputs\.([^\s}]+)\s*\}`)
 
 // requiredOutputNames returns the set of alias's own output names that must
 // be present on a candidate installation for it to satisfy this dependency:
 // outputs alias promotes to its parent via its own Outputs map, plus any
-// output a sibling dependency wires from alias (refsByToAlias, keyed by
-// wiringRef.ToAlias, as produced by extractWiringRefs).
+// output that a sibling dependency or a root parameter source consumes from
+// alias (refsByToAlias, keyed by wiringRef.ToAlias, as produced by
+// extractWiringRefs and extractParameterSourceRefs).
 func requiredOutputNames(alias string, dep v2.Dependency, refsByToAlias map[string][]wiringRef) []string {
 	seen := make(map[string]bool)
 	var names []string
@@ -34,8 +36,15 @@ func requiredOutputNames(alias string, dep v2.Dependency, refsByToAlias map[stri
 	}
 
 	for _, value := range dep.Outputs {
-		if m := selfOutputReference.FindStringSubmatch(value); m != nil {
+		for _, m := range selfOutputReference.FindAllStringSubmatch(value, -1) {
 			add(m[1])
+		}
+
+		sources, _ := v2.ParseAllDependencySources(value)
+		for _, src := range sources {
+			if src.Dependency == alias {
+				add(src.Output)
+			}
 		}
 	}
 
@@ -158,8 +167,8 @@ func hasRequiredOutputs(ctx context.Context, p *Porter, candidate storage.Instal
 	}
 
 	result := cnab.EvaluateInterfaceMatch(
-		cnab.InterfaceCandidate{Outputs: zeroOutputs(available)},
-		cnab.InterfaceRequirement{Outputs: zeroOutputs(required)},
+		cnab.InterfaceCandidate{Outputs: zeroEntries[bundle.Output](available)},
+		cnab.InterfaceRequirement{Outputs: zeroEntries[bundle.Output](required)},
 		cnab.InterfaceMatchOutputsOnly,
 	)
 	return result.Satisfied

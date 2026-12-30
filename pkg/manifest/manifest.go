@@ -1079,12 +1079,12 @@ type Dependency struct {
 
 	// Outputs is a map of values, keyed by the destination where the value is the
 	// source, to pass from the dependency and promote to a bundle-level outputs of
-	// the parent bundle. May either be the name of an output from the dependency, or
-	// a template value such as ${outputs.NAME} where the outputs variable holds the
-	// current dependency's outputs. The long form of the template syntax,
+	// the parent bundle. May either be a hard-coded value, or a template value such
+	// as ${outputs.NAME} where the outputs variable holds the current dependency's
+	// outputs. The long form of the template syntax,
 	// ${bundle.dependencies.DEP.outputs.NAME}, is also supported. The key is the
-	// parent bundle's output name, and the value is the data being passed to the
-	// dependency parameter.
+	// parent bundle's output name, and the value is the data being promoted to
+	// that output.
 	Outputs map[string]string `yaml:"outputs,omitempty"`
 }
 

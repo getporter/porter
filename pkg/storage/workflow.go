@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"slices"
 	"time"
 
 	"get.porter.sh/porter/pkg/cnab"
@@ -157,6 +158,22 @@ type JobStatus struct {
 	// Message communicates the outcome of the job's most recent run, for
 	// example an error message when Status is cnab.StatusFailed.
 	Message string `json:"message,omitempty"`
+}
+
+// AddResults adds results of a run of the job that aren't recorded yet, the
+// last of which is the job's most recent result.
+func (s *JobStatus) AddResults(results []Result) {
+	for _, r := range results {
+		if !slices.Contains(s.ResultIDs, r.ID) {
+			s.ResultIDs = append(s.ResultIDs, r.ID)
+		}
+		s.ResultID = r.ID
+	}
+}
+
+// HasSucceeded determines if a job has succeeded.
+func (w Workflow) HasSucceeded(jobID string) bool {
+	return w.Status.Jobs[jobID].Status == cnab.StatusSucceeded
 }
 
 // UpdateJob applies a change to the status of a job, and bumps the

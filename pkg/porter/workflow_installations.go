@@ -2,7 +2,9 @@ package porter
 
 import (
 	"fmt"
+	"slices"
 
+	"get.porter.sh/porter/pkg/secrets"
 	"get.porter.sh/porter/pkg/storage"
 )
 
@@ -17,7 +19,12 @@ const parentInstallationLabel = "sh.porter.parentInstallation"
 
 // buildJobInstallations returns the Installation each node's Job should
 // carry, keyed by NodeKey:
-//   - the root node gets rootInstallation as-is.
+//   - the root node gets rootInstallation, without the parameters that its
+//     bundle doesn't declare, such as ones dropped by a newer version. The
+//     run would remove them, and running the plan again would then reject
+//     them as unknown. rootInstallation should hold only what is saved: apply
+//     the user's parameter overrides to the result, so that vetting rejects an
+//     unknown one instead of it being left out here.
 //   - a node satisfied by an existing installation (Node.ResolvedInstallation)
 //     gets a copy of it.
 //   - a brand-new dependency node gets a freshly constructed
@@ -44,6 +51,11 @@ func buildJobInstallations(g *Graph, order []*Node, namespace string, rootInstal
 		switch {
 		case key.IsRoot:
 			inst = rootInstallation
+			// Cloned so that the caller's installation is left as it is
+			inst.Parameters.Parameters = slices.DeleteFunc(slices.Clone(rootInstallation.Parameters.Parameters), func(param secrets.SourceMap) bool {
+				_, declared := node.Bundle.Parameters[param.Name]
+				return !declared
+			})
 		case node.ResolvedInstallation != nil:
 			inst = *node.ResolvedInstallation
 			// Struct copy above shares References' backing array with

@@ -16,11 +16,10 @@ import (
 // matching, see #2650); the definitions are carried through so that future
 // work has real data to check against instead of bare names.
 //
-// Definitions is only ever populated from an interface.reference (the
-// pulled bundle's own Definitions map) -- interface.document has no
-// Definitions of its own to carry, since its schema references, if any, are
-// only resolvable against the parent bundle's Definitions map, which isn't
-// threaded through here (see #2685 follow-up).
+// Definitions holds the schemas that the outputs and parameters refer to. They
+// can come from the dependency's default bundle, an interface.reference (the
+// pulled bundle's Definitions) or the parent bundle, which an
+// interface.document refers to.
 type InterfaceRequirement struct {
 	Outputs     map[string]bundle.Output
 	Parameters  map[string]bundle.Parameter
