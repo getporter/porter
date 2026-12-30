@@ -111,6 +111,40 @@ func dbAndApp(t *testing.T, app storage.Job) (storage.Workflow, map[string]cnab.
 func TestPorter_RunWorkflow_Vetting(t *testing.T) {
 	ctx := context.Background()
 
+	t.Run("rejects an invalid supplied value even for another action", func(t *testing.T) {
+		app := workflowJob("01APP", "app", "01DB")
+		app.Installation.Parameters.Parameters = secrets.StrategyList{valueOf("port", "abc")}
+		w, bundles := dbAndApp(t, app)
+		bun := bundleWithStringParam("app", "port")
+		bun.Definitions["string"].Type = "integer"
+		param := bun.Parameters["port"]
+		param.ApplyTo = []string{cnab.ActionUpgrade}
+		bun.Parameters["port"] = param
+		setJobBundle(t, bundles, app, bun)
+		p, f := newWorkflowTestPorter(t, bundles)
+
+		err := p.RunWorkflow(ctx, w)
+
+		requireRejected(t, p, f, w, err, "job 01APP parameter port")
+	})
+
+	t.Run("defers a wired directory that overrides a missing set path", func(t *testing.T) {
+		app := workflowJob("01APP", "app", "01DB")
+		app.Installation.ParameterSets = []string{"app-params"}
+		app.Installation.Parameters.Parameters = secrets.StrategyList{wiredToOutput("data", "01DB", "data")}
+		w, bundles := dbAndApp(t, app)
+		bun := bundleWithStringParam("app", "data")
+		bun.RequiredExtensions = []string{cnab.FileParameterExtensionKey, cnab.DirectoryParameterExtensionKey}
+		bun.Custom = map[string]any{cnab.DirectoryParameterExtensionKey: cnab.DirectoryParameters{Parameters: []string{"data"}}}
+		bun.Definitions["string"].ContentEncoding = "base64"
+		p, _ := newWorkflowTestPorter(t, bundles)
+		initStorage(p)
+		path := secrets.SourceMap{Name: "data", Source: secrets.Source{Strategy: host.SourcePath, Hint: "/missing"}}
+		require.NoError(t, p.Parameters.InsertParameterSet(ctx, storage.NewParameterSet("dev", "app-params", path)))
+
+		require.NoError(t, p.checkJobParameters(ctx, w, app, bun))
+	})
+
 	t.Run("rejects a parameter set value that cannot be converted before running any job", func(t *testing.T) {
 		app := workflowJob("01APP", "app", "01DB")
 		app.Installation.ParameterSets = []string{"app-params"}
