@@ -438,6 +438,12 @@ func (p *Porter) checkJobParameters(ctx context.Context, w storage.Workflow, job
 		}
 	}
 
+	// Set paths can pass through loadParameterSets even when overridden.
+	// Drop them before resolving job values, including those deferred to a later stage.
+	for _, override := range overrides {
+		delete(values, override.Name)
+	}
+
 	own := storage.NewParameterSet("", "", plannedSources(w, overrides)...)
 	if resolved, err := p.Parameters.ResolveAll(ctx, own, own.Keys()); err != nil {
 		problems = append(problems, fmt.Errorf("job %s parameters: %w", job.ID, err))
@@ -462,7 +468,8 @@ func (p *Porter) checkJobParameters(ctx context.Context, w storage.Workflow, job
 	}
 	for _, name := range slices.Sorted(maps.Keys(def.Parameters)) {
 		param := def.Parameters[name]
-		if raw, known := values[name]; known && param.AppliesTo(job.Action) {
+		// Execution converts supplied values before filtering by action.
+		if raw, known := values[name]; known {
 			if err := p.checkParameterValue(ctx, job, def, name, raw); err != nil {
 				problems = append(problems, err)
 			}
