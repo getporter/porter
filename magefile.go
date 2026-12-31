@@ -584,12 +584,21 @@ func TestIntegration() {
 	}
 
 	// PORTER_INTEG_FILE is a space separated list of test files in tests/integration.
+	// PORTER_INTEG_PKG is a space separated list of package paths.
+	files := strings.Fields(os.Getenv("PORTER_INTEG_FILE"))
+	pkgs := strings.Fields(os.Getenv("PORTER_INTEG_PKG"))
+	if len(files) > 0 && len(pkgs) > 0 {
+		panic("PORTER_INTEG_FILE and PORTER_INTEG_PKG cannot both be set")
+	}
+
 	paths := []string{"./..."}
-	if files := strings.Fields(os.Getenv("PORTER_INTEG_FILE")); len(files) > 0 {
+	if len(files) > 0 {
 		paths = paths[:0]
 		for _, f := range files {
 			paths = append(paths, "./tests/integration/"+f)
 		}
+	} else if len(pkgs) > 0 {
+		paths = pkgs
 	}
 
 	args := append([]string{"test", verbose, "-timeout=30m", run, "-tags=integration"}, paths...)

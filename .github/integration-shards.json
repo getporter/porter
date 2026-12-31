@@ -78,5 +78,11 @@
       "reconcile_test",
       "workflow_test"
     ]
+  },
+  {
+    "name": "shard-pkg",
+    "packages": [
+      "./pkg/porter"
+    ]
   }
 ]
