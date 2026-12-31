@@ -28,7 +28,7 @@ jobs:
       - name: Build matrix
         id: matrix
         run: |
-          matrix=$(jq -c '{include: [.[] | {name, files: (.files | map(. + ".go") | join(" "))}]}' .github/integration-shards.json)
+          matrix=$(jq -c '{include: [.[] | {name, files: ((.files // []) | map(. + ".go") | join(" ")), packages: ((.packages // []) | join(" "))}]}' .github/integration-shards.json)
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
         shell: bash
 
@@ -74,6 +74,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       PORTER_INTEG_FILE: ${{ matrix.files }}
+      PORTER_INTEG_PKG: ${{ matrix.packages }}
     steps:
       - name: checkout
         uses: actions/checkout@v7
